@@ -6,9 +6,11 @@
 # present (MicroK8s provides both), subctl,
 # the MicroK8s kubeconfig and Helm caches of the invoking user, the persisted
 # cluster ID, leftover credential files in the invoking user's home, the route
-# watchdog, and the Submariner and Calico network state (interfaces, IPsec state,
-# policy routes).
+# watchdog, the IPsec firewall, and the Submariner and Calico network state
+# (interfaces, IPsec state, policy routes).
 # Remaining kernel state (iptables chains, ipsets) is cleared by a reboot.
+# Kept: the systemd-networkd drop-in and the cloud-init hostname setting that
+# setup-microk8s.sh writes.
 #
 # Usage:
 #   sudo ./reset-node.sh                    # remove everything listed above
@@ -104,6 +106,18 @@ if [[ -f /etc/systemd/system/submariner-route-watchdog.service ]]; then
 fi
 # The watchdog's credential (a token of the cluster removed above).
 rm -rf /etc/submariner-route-watchdog
+
+# The firewall unit starts at every boot. Left in place, it keeps dropping IKE and NAT-T with every
+# address except the former central gateway, also on a node that leaves the federation.
+if [[ -f /etc/systemd/system/submariner-hub-firewall.service || -d /etc/submariner-hub ]]; then
+  log "Removing the IPsec firewall (unit submariner-hub-firewall, table inet submariner_hub)"
+  systemctl disable --now submariner-hub-firewall.service >/dev/null 2>&1 || true
+  rm -f /etc/systemd/system/submariner-hub-firewall.service
+  rm -rf /etc/submariner-hub
+  systemctl daemon-reload
+fi
+# Stopping the unit deletes the table; this covers a table whose unit is already gone.
+nft delete table inet submariner_hub 2>/dev/null || true
 
 log "Clearing Submariner and Calico network state"
 for link in vx-submariner vxlan.calico; do

@@ -67,7 +67,7 @@ Only for a node that carries an earlier attempt; `preflight.sh` reports an insta
 sudo ./reset-node.sh --reboot
 ```
 
-The script removes MicroK8s and its data, old helm and kubectl snaps, `subctl`, the user's MicroK8s kubeconfig and Helm caches, the persisted cluster ID, leftover credential files, the route watchdog and its credential, and the Submariner and Calico network state. Then revoke the node's previous identity on the central cluster: `../enrollment/revoke-remote.sh CLUSTER_ID=<previous id>`.
+The script removes MicroK8s and its data, old helm and kubectl snaps, `subctl`, the user's MicroK8s kubeconfig and Helm caches, the persisted cluster ID, leftover credential files, the route watchdog and its credential, the IPsec firewall, and the Submariner and Calico network state. Then revoke the node's previous identity on the central cluster: `../enrollment/revoke-remote.sh CLUSTER_ID=<previous id>`.
 
 ## 1) Enroll the node (central cluster)
 
@@ -393,6 +393,8 @@ kubectl label node "$(kubectl get nodes -o jsonpath='{.items[0].metadata.name}')
 ```
 
 `subctl uninstall --yes` does the same in one step; `reset-node.sh` resets the whole node. Deleting the namespace also deletes the route watchdog's account: before the node joins again, run `sudo ./setup-microk8s.sh` again.
+
+These steps keep the host services of `setup-microk8s.sh`: the route watchdog and the IPsec firewall. The firewall keeps dropping IKE and NAT-T with every address except the central gateway. On a node that leaves the federation, remove both with `reset-node.sh`, or stop them: `sudo systemctl disable --now submariner-route-watchdog submariner-hub-firewall`.
 
 On the central cluster:
 
