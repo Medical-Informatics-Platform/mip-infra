@@ -80,7 +80,7 @@ cd deployments/hybrid/federations/federation-Z/enrollment
 ```
 
 - `enroll-remote.sh` prints the cluster ID and the token expiry. Record both with the site.
-- Pass `CLUSTER_ID=<id>` to enroll an existing node again (new token). Pass the same `SUBNETS` and `EXPORTS` as before: a run rewrites the record, and the script warns when the record changes. Without `CLUSTER_ID` every run creates a new account; revoke unused ones with `revoke-remote.sh`.
+- Pass `CLUSTER_ID=<id>` to enroll an existing node again (new token). Pass the same `SUBNETS` and `EXPORTS` as before: the script stops, before any change, when they differ from the record. `FORCE_RECORD=true` changes the record. Without `CLUSTER_ID` every run creates a new account; revoke unused ones with `revoke-remote.sh`.
 - `verify-enrollment.sh` uses only the issued token, with server-side dry runs. The node's own objects must be admitted. Objects with another cluster's ID, other subnets or other services must be refused, and Secrets must be unreadable.
 - Through the SSH SOCKS tunnel of `docs/remote-access.md`, the script finds `socks5://127.0.0.1:1080` itself; `PROXY_URL` overrides it.
 

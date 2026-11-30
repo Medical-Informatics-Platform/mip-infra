@@ -36,10 +36,12 @@
 #                        (required if the remote's Submariner resource sets brokerK8sSecret)
 #   ROTATE_IDENTITY      default false; true deletes and recreates the ServiceAccount first, which invalidates
 #                        every token issued to it so far (a re-run without it only adds a token)
+#   FORCE_RECORD         default false; true lets a re-run change the recorded subnets and exports
 #
 # Re-runs keep the account and issue a fresh token. Previously issued tokens stay valid until they expire
-# unless ROTATE_IDENTITY=true is used (or revoke-remote.sh deletes the account). A re-run also rewrites the
-# enrollment record: pass the SUBNETS and EXPORTS of the first run again; the script warns when they differ.
+# unless ROTATE_IDENTITY=true is used (or revoke-remote.sh deletes the account). A re-run must pass the
+# SUBNETS and EXPORTS of the record: the script stops before any change when they differ, so a token
+# rotation cannot drop the subnet pin by accident. FORCE_RECORD=true changes the record.
 set -euo pipefail
 
 log() { printf '==> %s\n' "$*"; }
@@ -49,7 +51,7 @@ die() { printf 'ERROR: %s\n' "$*" >&2; exit 1; }
 for arg in "$@"; do
   case "$arg" in
     *=*) export "${arg?}" ;;
-    -h|--help) sed -n '2,42p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,44p' "$0"; exit 0 ;;
     *) die "unknown argument '${arg}' (use KEY=value)" ;;
   esac
 done
@@ -75,6 +77,7 @@ fi
 EXPORTS="$(tr -d '[:space:]' <<<"${EXPORTS-$default_exports}")"
 BROKER_SECRET_SYNCER="${BROKER_SECRET_SYNCER:-false}"
 ROTATE_IDENTITY="${ROTATE_IDENTITY:-false}"
+FORCE_RECORD="${FORCE_RECORD:-false}"
 CLUSTER_ID="${CLUSTER_ID:-rn-$(openssl rand -hex 4)}"
 OUT_DIR="${OUT_DIR:-./enroll-${CLUSTER_ID}}"
 SA="cluster-${CLUSTER_ID}"
@@ -125,20 +128,27 @@ if ! kubectl get validatingadmissionpolicy submariner-remote-cluster-records >/d
 fi
 kubectl -n "$OPERATOR_NS" get secret "$PSK_SECRET" >/dev/null 2>&1 \
   || die "secret ${PSK_SECRET} not found in ${OPERATOR_NS} (created once by hand, see common/submariner/README.md, Install, step 2)"
+# A re-run rewrites the record with the values of this run. Checked before the account is touched: a
+# token rotation that leaves SUBNETS out would otherwise remove the subnet pin. An existing record
+# prints at least the separator; a missing one prints nothing.
+recorded="$(kubectl -n "$BROKER_NS" get configmap "$SA" --ignore-not-found \
+  -o jsonpath='{.data.subnets}{"|"}{.data.exports}')" \
+  || die "could not read the enrollment record ${SA} in ${BROKER_NS}"
+recorded="$(tr -d '[:space:]' <<<"$recorded")"
+if [[ -n "$recorded" && "$recorded" != "$(tr -d '[:space:]' <<<"$SUBNETS")|${EXPORTS}" ]]; then
+  change="subnets '${recorded%%|*}' -> '$(tr -d '[:space:]' <<<"$SUBNETS")', exports '${recorded#*|}' -> '${EXPORTS}'"
+  if [[ "$FORCE_RECORD" == true ]]; then
+    warn "the record of ${SA} changes: ${change}"
+  else
+    die "this run would change the record of ${SA}: ${change}. To keep the record, pass" \
+      "SUBNETS='${recorded%%|*}' EXPORTS='${recorded#*|}'; to change it, add FORCE_RECORD=true. Nothing was changed."
+  fi
+fi
 
 # --- identity ---------------------------------------------------------------------------------------------
 if [[ "$ROTATE_IDENTITY" == true ]] && kubectl -n "$BROKER_NS" get serviceaccount "$SA" >/dev/null 2>&1; then
   log "Deleting ServiceAccount ${SA} to invalidate all tokens issued so far"
   kubectl -n "$BROKER_NS" delete serviceaccount "$SA"
-fi
-
-# A re-run rewrites the record with the values of this run.
-if recorded="$(kubectl -n "$BROKER_NS" get configmap "$SA" -o jsonpath='{.data.subnets}{"|"}{.data.exports}' 2>/dev/null)"; then
-  recorded="$(tr -d '[:space:]' <<<"$recorded")"
-  if [[ "$recorded" != "$(tr -d '[:space:]' <<<"$SUBNETS")|${EXPORTS}" ]]; then
-    warn "the record of ${SA} changes: subnets '${recorded%%|*}' -> '$(tr -d '[:space:]' <<<"$SUBNETS")'," \
-      "exports '${recorded#*|}' -> '${EXPORTS}'. Pass SUBNETS and EXPORTS as recorded to keep them."
-  fi
 fi
 
 log "Ensuring ServiceAccount ${SA}, enrollment ConfigMap and RoleBinding(s) in ${BROKER_NS}"
