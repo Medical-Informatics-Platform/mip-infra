@@ -148,8 +148,9 @@
 
   packageRules: [
     // The route watchdog's kubectl must stay within one minor version of the central API server.
-    // Patch and digest updates only; bump the minor by hand with the cluster.
-    { matchPackageNames: ['alpine/kubectl'], matchUpdateTypes: ['major', 'minor'], enabled: false },
+    // Patch and digest updates only; bump the minor by hand with the cluster. Renovate matches the
+    // name as the manifest writes it, registry included.
+    { matchPackageNames: ['docker.io/alpine/kubectl'], matchUpdateTypes: ['major', 'minor'], enabled: false },
     // Git commits carry no release timestamp for minimumReleaseAge, and the review of the PR is
     // the gate for the pinned notebook examples anyway.
     { matchDepNames: ['mip-examples'], minimumReleaseAge: null },
