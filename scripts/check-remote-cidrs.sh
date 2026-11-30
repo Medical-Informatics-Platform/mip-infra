@@ -14,7 +14,9 @@
 #     remoteNodes;
 #   - the policy rendered for each federation passes its pod CIDRs to its own
 #     namespace only and ends, in each direction, with a Deny of all its networks;
-#   - common/security/remote-clusters names no network and no namespace.
+#   - common/security/remote-clusters names no network and no namespace;
+#   - both federation ApplicationSets of common/security/netpol.yaml read the
+#     same repository.
 #
 # Usage: scripts/check-remote-cidrs.sh   (needs yq v4 and helm; exit 1 on drift)
 set -euo pipefail
@@ -203,6 +205,17 @@ done <<<"$feds"
 # --- 4. the shared tier directory names no network and no namespace --------------------------------
 if grep -nE '^[[:space:]-]*(nets|notNets|namespaceSelector):' "$tier_dir"/*.yaml; then
   fail "$tier_dir must stay generic: networks and namespaces belong in the federation's remote-networks.yaml"
+fi
+
+# --- 5. both federation generators read the same repository ----------------------------------------
+# A hybrid federation gets its default deny from federation-network-policies and its remote-clusters
+# policy from federation-remote-networks. If they read different repositories, a federation defined
+# in one of them gets no policy for its remote networks.
+netpol=common/security/netpol.yaml
+src_policies=$(yq -r 'select(.metadata.name == "federation-network-policies") | .spec.generators[0].matrix.generators[0].git | .repoURL + " " + .revision' "$netpol")
+src_remote=$(yq -r 'select(.metadata.name == "federation-remote-networks") | .spec.generators[0].git | .repoURL + " " + .revision' "$netpol")
+if [[ -z "$src_policies" || "$src_policies" != "$src_remote" ]]; then
+  fail "$netpol: federation-remote-networks reads '${src_remote}', federation-network-policies reads '${src_policies}'; both must read the same repository and revision"
 fi
 
 [[ $rc -eq 0 ]] && echo "OK: remote networks agree across node values, remote-networks.yaml, federation policies and the rendered tier policy"

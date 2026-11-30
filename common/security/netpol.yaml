@@ -167,6 +167,10 @@ spec:
 # name gives the namespace. Nothing under common/ names a federation or a
 # network.
 #
+# The generator reads the same repository and revision as
+# federation-network-policies above: a federation is defined in one place.
+# scripts/check-remote-cidrs.sh fails when the two differ.
+#
 # preserveResourcesOnDeletion: when a federation's file disappears, its policy
 # stays and keeps confining its remote networks until deleted by hand.
 apiVersion: argoproj.io/v1alpha1
@@ -183,7 +187,7 @@ metadata:
 spec:
   generators:
     - git:
-        repoURL: https://github.com/Medical-Informatics-Platform/mip-infra.git
+        repoURL: git@github.com:Medical-Informatics-Platform/mip-deployments.git
         revision: main
         files:
           - path: deployments/hybrid/federations/*/mip-infrastructure/remote-networks.yaml
