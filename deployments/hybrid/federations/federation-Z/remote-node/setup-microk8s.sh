@@ -385,9 +385,11 @@ fi
 #
 # Every minute the watchdog compares table 150 with the remote subnets in the
 # Gateway status. After two failed checks in a row it deletes the route agent
-# pod; the new pod restores the rule and the routes. At most one restart per 15
-# minutes. It does nothing while the API does not answer or this node is not
-# the active gateway. Log: journalctl -u submariner-route-watchdog
+# pod; the new pod restores the rule and the routes. Restarts are at least 15
+# minutes apart. When a restart does not restore the routing, the interval
+# doubles, up to 4 hours; it resets once the routing is complete. It does
+# nothing while the API does not answer or this node is not the active
+# gateway. Log: journalctl -u submariner-route-watchdog
 #
 # It runs without root, capabilities or open ports. Its own account may read
 # the Gateway objects and delete the route agent pod, nothing else: the
@@ -522,11 +524,15 @@ watchdog_bin_want="$(cat <<'WATCHDOG'
 set -u
 kubectl=(/snap/microk8s/current/kubectl --kubeconfig "${CREDENTIALS_DIRECTORY}/kubeconfig" --request-timeout=15s)
 ns=submariner-operator
-interval=60
-needed=2
-cooldown=900
+interval=60    # seconds between checks
+needed=2       # incomplete checks in a row before a restart
+base=900       # minimum seconds between restarts
+max=14400      # upper limit of the interval while restarts do not help
+cooldown=$base
 bad=0
 last=0
+restarted=0    # 1 from a restart until the policy routing is complete
+noted=0        # "did not help" logged for the last restart
 api_ok=1
 err=/tmp/kubectl.err
 node="$(hostname | tr '[:upper:]' '[:lower:]')"
@@ -559,22 +565,41 @@ while :; do
     rule=0
     ip rule show | grep -q 'lookup 150' && rule=1
     if [ "$rule" = 1 ] && [ -z "$missing" ]; then
-      [ "$bad" -gt 0 ] && echo "policy routing complete again"
+      if [ "$bad" -gt 0 ] || [ "$restarted" = 1 ]; then
+        echo "policy routing complete again"
+      fi
       bad=0
+      restarted=0
+      noted=0
+      cooldown=$base
     else
-      bad=$((bad + 1))
-      table="$(ip route show table 150 2>/dev/null | tr '\n' ';')"
-      echo "policy routing incomplete (${bad}/${needed}): rule=${rule} missing:${missing:- none}; table 150: ${table}"
-      now="$(date +%s)"
-      if [ "$bad" -ge "$needed" ] && [ $((now - last)) -ge "$cooldown" ]; then
-        # One deletecollection request; the answer holds pod specs and is not printed.
-        if "${kubectl[@]}" delete --raw "$pods" >/dev/null 2>"$err"; then
-          echo "restarted the route agent on ${node}"
-          last="$now"
-        else
-          echo "route agent restart failed: $(head -n 1 "$err")"
+      if [ "$bad" -lt "$needed" ]; then
+        bad=$((bad + 1))
+        table="$(ip route show table 150 2>/dev/null | tr '\n' ';')"
+        echo "policy routing incomplete (${bad}/${needed}): rule=${rule} missing:${missing:- none}; table 150: ${table}"
+      fi
+      if [ "$bad" -ge "$needed" ]; then
+        # A restart that did not restore the routing doubles the wait, so a fault the route agent
+        # cannot repair does not restart it every 15 minutes for ever.
+        if [ "$restarted" = 1 ] && [ "$noted" = 0 ]; then
+          cooldown=$((cooldown * 2))
+          [ "$cooldown" -le "$max" ] || cooldown=$max
+          echo "restart did not help; next restart after $((cooldown / 60)) minutes"
+          noted=1
         fi
-        bad=0
+        now="$(date +%s)"
+        if [ $((now - last)) -ge "$cooldown" ]; then
+          # One deletecollection request; the answer holds pod specs and is not printed.
+          if "${kubectl[@]}" delete --raw "$pods" >/dev/null 2>"$err"; then
+            echo "restarted the route agent on ${node}"
+            last="$now"
+            restarted=1
+            noted=0
+          else
+            echo "route agent restart failed: $(head -n 1 "$err")"
+          fi
+          bad=0
+        fi
       fi
     fi
   fi
