@@ -24,6 +24,7 @@ DATA_DIR="${DATA_DIR:-${MANIFEST_DIR}/data/synthetic_v_0_1}"
 DATASET="${DATASET:-synthetic_a}"
 NS=federation-z
 EXPORT=exareme2-test-workers-service
+AGGREGATION=exaflow-aggregation-service # exported by the central cluster
 WORKER=exaflow-localworker
 
 log() { printf '==> %s\n' "$*"; }
@@ -66,17 +67,21 @@ if [[ "$had_worker" == true && "$cm_result" == *configured* ]]; then
   kubectl -n "$NS" rollout restart "statefulset/${WORKER}"
 fi
 
-# The Lighthouse agent distributes the central exports into this namespace as
+# The Lighthouse agent distributes the central export into this namespace as
 # soon as it exists; the worker needs the aggregation server name to resolve.
-log "Waiting for the central services to be imported into ${NS}"
+# The import is awaited by name: the node's own export comes back as an import too.
+log "Waiting for the central ${AGGREGATION} to be imported into ${NS}"
+imported=false
 for _ in $(seq 1 24); do
-  imports="$(kubectl -n "$NS" get serviceimports.multicluster.x-k8s.io -o name 2>/dev/null | grep -c . || true)"
-  (( imports >= 2 )) && break
+  if kubectl -n "$NS" get serviceimports.multicluster.x-k8s.io "$AGGREGATION" >/dev/null 2>&1; then
+    imported=true
+    break
+  fi
   sleep 5
 done
 kubectl -n "$NS" get serviceimports.multicluster.x-k8s.io 2>/dev/null || true
-if (( imports < 2 )); then
-  log "WARNING: fewer than two ServiceImports after 2 minutes; check kubectl -n submariner-operator logs deploy/submariner-lighthouse-agent"
+if [[ "$imported" != true ]]; then
+  log "WARNING: no ServiceImport ${AGGREGATION} after 2 minutes; check kubectl -n submariner-operator logs deploy/submariner-lighthouse-agent"
 fi
 
 log "Waiting for the worker (data model load and health checks take a few minutes)"
