@@ -1,10 +1,10 @@
 ---
 # MIP notebook operator: builds JupyterHub notebook pods from Notebook /
-# NotebookProfile resources (mip-jupyter/operator). Synced here: the operator
+# NotebookProfile resources (mip repository, operator/). Synced here: the operator
 # Deployment, the mip-notebook-rbac-manager CronJob that binds the operator and
-# the hub in every federation namespace (manifests/reconcile.sh), and the
-# notebook API proxy through which the hubs reach the Kubernetes API
-# (manifests/api-proxy.yaml, certificates from cert-manager). CRDs,
+# the spawn API in every federation namespace (manifests/reconcile.sh), and the
+# spawn API through which the hubs ask for notebooks (manifests/spawn-api.yaml,
+# certificate from the private CA in manifests/notebooks-ca.yaml). CRDs,
 # ServiceAccounts, RBAC and the admission policies are applied out-of-band from
 # base/mip-infrastructure/notebook-operator/; the NetworkPolicies come from
 # common/security (common-network-policies).

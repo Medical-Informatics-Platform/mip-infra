@@ -1,0 +1,109 @@
+---
+# Spawn API: the hubs start and stop notebooks through this HTTPS API instead of the Kubernetes
+# API (jupyterhub.spawner: operator-api; docs/notebooks-without-kubernetes-credentials.md). Same
+# image as the controller (deployment.yaml) in --mode=spawn-api, under its own account
+# mip-notebook-spawn-api: Notebooks get/create/delete and token Secrets create where the
+# reconciler binds it, TokenReviews; no pods. A hub authenticates with a projected token for the
+# audience mip-notebook-operator, checked here with a TokenReview, and may only act in its own
+# namespace. Serving certificate below, from the CA the hubs trust (ConfigMap
+# mip-notebooks-ca). Network policies: common/security.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: mip-notebook-spawn-api
+  namespace: mip-notebooks-system
+  labels:
+    app.kubernetes.io/name: mip-notebook-spawn-api
+  annotations:
+    checkov.io/skip1: CKV_K8S_38=the spawn API authenticates to the API server with
+      this token
+    # NetworkPolicy mip-notebook-spawn-api: common/security/common-templates (Helm, not seen by the scan).
+    checkov.io/skip2: CKV2_K8S_6=NetworkPolicy rendered by common/security/common-templates
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: mip-notebook-spawn-api
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: mip-notebook-spawn-api
+    spec:
+      serviceAccountName: mip-notebook-spawn-api
+      securityContext:
+        runAsNonRoot: true
+        # The image's nonroot user; fsGroup lets the TLS key be mounted read-only for it.
+        runAsUser: 65532
+        runAsGroup: 65532
+        fsGroup: 65532
+        seccompProfile: {type: RuntimeDefault}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                topologyKey: kubernetes.io/hostname
+                labelSelector:
+                  matchLabels:
+                    app.kubernetes.io/name: mip-notebook-spawn-api
+      containers:
+        - name: spawn-api
+          # Same image as the controller (deployment.yaml), pinned by digest.
+          image: hbpmip/mip-notebook-operator:9.3.0@sha256:92542f0926aa06ab29c2c47dd74cb45feabdac173af4cd3da6424eb6c90373cb
+          args:
+            - --mode=spawn-api
+            - --spawn-api-bind-address=:8443
+            - --tls-cert-dir=/etc/mip-notebook-spawn-api/tls
+            - --health-probe-bind-address=:8081
+          ports:
+            - {name: https, containerPort: 8443}
+            - {name: probes, containerPort: 8081}
+          livenessProbe:
+            httpGet: {path: /healthz, port: probes}
+            initialDelaySeconds: 10
+          readinessProbe:
+            httpGet: {path: /readyz, port: probes}
+            initialDelaySeconds: 5
+          resources:
+            requests: {cpu: 10m, memory: 32Mi}
+            limits: {cpu: 500m, memory: 128Mi}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            - {name: tls, mountPath: /etc/mip-notebook-spawn-api/tls, readOnly: true}
+      volumes:
+        - name: tls
+          secret: {secretName: mip-notebook-spawn-api-tls, defaultMode: 0o440}
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mip-notebook-spawn-api
+  namespace: mip-notebooks-system
+spec:
+  selector:
+    app.kubernetes.io/name: mip-notebook-spawn-api
+  ports:
+    - {name: https, port: 443, targetPort: https}
+---
+# Serving certificate (one year, renewed thirty days before expiry), from the CA of
+# notebooks-ca.yaml; the spawn API reloads it from the Secret without a restart. The
+# hubs verify the service name.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: mip-notebook-spawn-api
+  namespace: mip-notebooks-system
+spec:
+  secretName: mip-notebook-spawn-api-tls
+  duration: 8760h
+  renewBefore: 720h
+  revisionHistoryLimit: 1
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Always}
+  dnsNames:
+    - mip-notebook-spawn-api.mip-notebooks-system.svc
+    - mip-notebook-spawn-api.mip-notebooks-system.svc.cluster.local
+  usages: [server auth]
+  issuerRef: {name: notebook-api-proxy-ca, kind: Issuer}

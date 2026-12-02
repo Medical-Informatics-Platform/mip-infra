@@ -1,18 +1,24 @@
 ---
 jupyterhub:
-  # The MIP notebook operator creates notebook pods (common/notebook-operator).
-  spawner: operator
-  # Hub Role/RoleBinding: base/mip-infrastructure/notebook-operator/rbac.yaml.
+  # The hub asks the spawn API in mip-notebooks-system for notebooks
+  # (common/notebook-operator/manifests/spawn-api.yaml); the MIP notebook operator creates the
+  # pods. The hub holds no Kubernetes credential: a projected token for the audience
+  # mip-notebook-operator, which the API server refuses, and the CA the reconciler copies into
+  # every federation (ConfigMap mip-notebooks-ca). URL, CA name and the 3600 s token are the chart
+  # defaults (jupyterhub.operatorApi); the audience is fixed to mip-notebook-operator in the chart.
+  spawner: operator-api
+  # The chart renders no Role in operator-api mode either way.
   rbac:
     create: false
-  # The chart's tags (mip-jupyter 0.2.1 in MIP 9.2.1, mip-stack.yaml), pinned here
-  # by digest because the tags are mutable and the nodes pull IfNotPresent. Same release as
-  # the notebook operator (common/notebook-operator/manifests/deployment.yaml).
+  # mip-jupyter 0.3.0, the release that MIP 9.3.0 ships: the operator-api spawner, which also
+  # deletes the Notebook of a server stopped from inside, and JupyterHub 6.1, which upgrades the
+  # 5.5 database of 0.2.1 on start after copying it to jupyterhub.sqlite.<timestamp>. Pinned by
+  # digest because tags are mutable and the nodes pull IfNotPresent.
   image:
-    tag: 0.2.1@sha256:ada62c2715f09d0c6b73aa850aed3fe9007b0ec72e9f1979c4bf71e4296e486a
+    tag: 0.3.0@sha256:3de7080cab5442c4beba9a1b9c1f87a3d0d4fec46baea445b33e00c88142930d
   singleuser:
     image:
-      tag: 0.2.1@sha256:3253b8d6ed8645a18e7c6f2ab57bcbd0ef2b21e087fe615e21928014ca730e78
+      tag: 0.3.0@sha256:47e7cfffff820dab28c0a7438e47cb72b7684ebe83393b8a4dabb2b88c0d910f
   codex:
     # Shared proxy (common/athena-proxy); the real URL is in mip-athena/codex-llm.
     baseUrl: http://athena-proxy.mip-athena.svc/v1

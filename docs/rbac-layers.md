@@ -35,14 +35,14 @@ Two SAs, both cluster-scoped. Sources:
 | `apps` | deployments, statefulsets, daemonsets, replicasets | C/U/D/P | From upstream |
 | `batch` | jobs, cronjobs | C/U/D/P | From upstream |
 | `rbac.authorization.k8s.io` | roles, rolebindings | **none** | intentionally **not granted** — namespaced RBAC from charts is not synced (see Layer 4) |
-| `notebooks.mip.ebrains.eu` | notebookprofiles | C/U/D/P | NotebookProfile synced by `madgik/mip`; the hub ClusterRole `mip-jupyterhub` that grants `notebooks` is out-of-band and bound per federation by the notebook RBAC reconciler (Layer 4) |
+| `notebooks.mip.ebrains.eu` | notebookprofiles | C/U/D/P | NotebookProfile synced by `madgik/mip`; the spawn API's right on `notebooks` is out-of-band and bound per federation by the notebook RBAC reconciler (Layer 4) |
 | `networking.k8s.io` | ingresses, ingressclasses, networkpolicies | full | From upstream |
 | `cert-manager.io` | certificates, issuers, **clusterissuers** | C/U/D/P | only project that needs ClusterIssuer is `mip-common` |
 | `monitoring.coreos.com` | servicemonitors, prometheusrules | C/U/D/P | From upstream |
 | `apiextensions.k8s.io` | customresourcedefinitions | C/U/D/P | only ECK chart needs CRDs at install; `mip-common` and `mip-monitoring` whitelist them |
 | `admissionregistration.k8s.io` | mutating/validatingadmissionwebhooks | **none** | intentionally **not granted** — every AppProject blacklists Webhooks; if a future chart needs them, restore here AND whitelist in the AppProject in the same PR |
 | `submariner.io`, `operator.openshift.io`, `config.openshift.io`, `projectcalico.org`, `network.openshift.io` | submariners/gateways/clusters/dnses/networks/ippools/etc. | mixed | submariner-only |
-| `projectcalico.org` | tiers; `tier.globalnetworkpolicies` named `remote-clusters.*` | C/U/D/P | `mip-security` only: confinement of the Submariner remote CIDRs (`common/security/remote-clusters`); Calico's tiered-policy RBAC, no write on default-tier policies |
+| `projectcalico.org` | tiers; `tier.globalnetworkpolicies` named `remote-clusters.*` | C/U/D/P | `mip-security` only: confinement of the Submariner remote CIDRs (`common/security/remote-clusters`); Calico's tiered-policy RBAC, no cluster-wide write on default-tier policies. The one default-tier policy Argo CD syncs, `mip-notebook-api-access`, is granted by a Role in `mip-notebooks-system` only (Layer 4, `../notebook-operator/rbac.yaml`) |
 | `multicluster.x-k8s.io` | serviceexports | C/U/D/P | hybrid federations export the aggregation server and controller to remote nodes |
 | ECK groups (`elasticsearch.k8s.elastic.co`, etc.) | elasticsearches, kibanas, beats, … | C/U/D/P/G/L/W | mip-monitoring-only |
 
@@ -89,7 +89,7 @@ Source of truth: [`projects/static/`](../projects/static/) and the per-fed templ
 | **mip-argo-project-monitoring** | `elastic-system` | none | workload kinds + Ingress + Gateway API routes + ECK CRs | ❌ blacklisted |
 | **mip-argo-project-federations** *(umbrella)* | `argocd-mip-team` | none | `Application` only | ❌ blacklisted |
 | **mip-argo-project-federation-`<name>`** *(per-fed, templated)* | `federation-<name>`, `argocd-mip-team` | `Namespace` | full workload set + Ingress + Gateway API routes + `NotebookProfile` | ❌ not whitelisted (hub binding by the notebook RBAC reconciler, Layer 4) |
-| **mip-argo-project-security** | `federation-*`, `mip-common-*`, `argocd-mip-team` (nominal, cluster-scoped objects only) | `Namespace`, Calico `Tier`, `GlobalNetworkPolicy` | `NetworkPolicy` | ❌ blacklisted |
+| **mip-argo-project-security** | `federation-*`, `mip-common-*`, `argocd-mip-team` (nominal, cluster-scoped objects only) | `Namespace`, Calico `Tier`, `GlobalNetworkPolicy` | `NetworkPolicy` (Kubernetes and Calico) | ❌ blacklisted |
 | **mip-argo-project-submariner** *(opted-out of lint)* | `submariner-k8s-broker`, `submariner-operator` | `CRD`, submariner.io CRs | full workload set | whitelisted at L2, **no L1 grant** (not synced) |
 
 Every project also carries an explicit `clusterResourceBlacklist`:
@@ -130,7 +130,7 @@ Instead it is shipped under [`base/mip-infrastructure/rbac/`](../base/mip-infras
 | `eck-beats-rbac.yaml` | `eck-filebeat`, `eck-metricbeat` SAs in `elastic-system` | ClusterRole + ClusterRoleBinding |
 | `haproxy-public-rbac.yaml` | `haproxy-public` SA in `ingress-nginx` | ClusterRole + ClusterRoleBinding **plus** namespaced Role + RoleBinding (leader-election in `ingress-nginx`) |
 | `submariner-rbac.yaml` | submariner gateway/operator/routeagent/lighthouse | mixed cluster + namespaced (submariner-k8s-broker, submariner-operator) |
-| `../notebook-operator/rbac.yaml` | `mip-notebook-operator` and `mip-notebook-rbac-manager` SAs in `mip-notebooks-system`; the `jupyterhub` SA of each federation | ClusterRoles `mip-notebook-operator` (pods/PVCs create, no Secrets; the only component that creates notebook pods) and `mip-jupyterhub` (`notebooks`, `secrets: create`), both bound by **RoleBinding** in every federation namespace by the reconciler CronJob (`common/notebook-operator/manifests/reconcile.sh`), never cluster-wide; the reconciler's ClusterRole (`namespaces` read, `rolebindings` write, `bind` on exactly those two ClusterRoles) and the `ValidatingAdmissionPolicy` that confines it; a second policy pins the hub's `secrets: create` to its own `jupyter-*-token` Opaque Secrets owned by a Notebook; the reconciler also copies the CA of the notebook API proxy into each federation (ConfigMap `notebook-api-proxy-ca`, read from the cert-manager request status, never from a Secret; no cluster-wide ConfigMap read) under a third policy that pins its ConfigMap writes to that one PEM key; leader-election Role |
+| `../notebook-operator/rbac.yaml` | `mip-notebook-operator`, `mip-notebook-spawn-api` and `mip-notebook-rbac-manager` SAs in `mip-notebooks-system`; the Argo CD `argocd-application-controller` SA, in that namespace only | ClusterRoles `mip-notebook-operator` (pods/PVCs create, no Secrets; the only component that creates notebook pods) and `mip-notebook-spawn-api` (`notebooks` get/create/delete, `secrets: create`, no pods; plus a ClusterRoleBinding for `tokenreviews` to check the hubs' tokens), both bound by **RoleBinding** in every federation namespace by the reconciler CronJob (`common/notebook-operator/manifests/reconcile.sh`), never cluster-wide; the hubs hold no Kubernetes credential (`jupyterhub.spawner: operator-api`, `jupyterhub.rbac.create: false`); the reconciler's ClusterRole (`namespaces` read, `rolebindings` write, `bind` on exactly those two ClusterRoles) and the `ValidatingAdmissionPolicy` that confines it; a second policy pins the spawn API's `secrets: create` to the Opaque `<notebook>-<uid>-token` Secret of the `jupyter-*` Notebook that owns it; the reconciler also copies the CA of the spawn API into each federation (ConfigMap `mip-notebooks-ca`, read from the cert-manager request status, never from a Secret; no cluster-wide ConfigMap read) under a third policy that pins its ConfigMap writes to that one PEM key; leader-election Role; Role `argocd-mip-notebook-api-access` in `mip-notebooks-system`, bound to the Argo CD controller: write on the Calico policy `mip-notebook-api-access` (update, patch and delete by name; create against the tier wildcard `default.*`, which a create cannot name, so the controller may create other default-tier policies in that namespace and in no other) |
 | `submariner-remote-admission.yaml` | per-remote broker accounts `cluster-<id>` in `submariner-k8s-broker` | namespaced Role `submariner-remote-cluster` plus two cluster-scoped `ValidatingAdmissionPolicy` objects and their bindings (ownership of broker objects, subnet pinning) |
 
 **Dynamic federation namespaces.** Nothing under Layer 4 names a federation. The CronJob
@@ -154,7 +154,7 @@ for all callers until it is fixed or its binding deleted, which is why the kind 
 so charts that ship their own `Role`/`RoleBinding` (`madgik/mip` JupyterHub,
 submariner broker/operator) must have that RBAC applied out-of-band here —
 their Layer-2 whitelists no longer imply a Layer-1 grant.
-The hub's ClusterRole `mip-jupyterhub` only covers `notebooks` and `secrets: create` (`jupyterhub.spawner: operator`, `jupyterhub.rbac.create: false`): the notebook operator creates the pods, so neither the hub nor this controller holds `pods: create`, and the reconciler, not Argo CD, binds it per federation. **Cluster-scoped** RBAC from any chart is still rejected by Layer 2 and fails the sync loudly, which is the desired behavior.
+The hubs hold no Kubernetes credential (`jupyterhub.spawner: operator-api`, `jupyterhub.rbac.create: false`): the spawn API creates the Notebooks and the notebook operator creates the pods, so neither the hub nor this controller holds `pods: create`, and the reconciler, not Argo CD, binds the operator and spawn API per federation. **Cluster-scoped** RBAC from any chart is still rejected by Layer 2 and fails the sync loudly, which is the desired behavior.
 
 ---
 
@@ -171,7 +171,8 @@ The hub's ClusterRole `mip-jupyterhub` only covers `notebooks` and `secrets: cre
 | New AppProject forgets RBAC blacklist | 2 | ✅ pre-commit blocks |
 | New federation forgets notebook RBAC | 4 | ✅ nothing to add: bindings and watch list follow the namespace label |
 | Reconciler account compromised | 4 | ✅ admission policies limit it to the two notebook bindings and the CA ConfigMap in `federation-*` namespaces, plus its own state ConfigMap |
-| Hub pod reaches the API server | 4 | ⚠ today (`apiServer.hubDirect: true`, pinned to the control-plane addresses); the notebook API proxy is deployed and takes over once the chart points the hub at it; removal of every hub credential: [how-to-implement-the-notebook-properly.md](../how-to-implement-the-notebook-properly.md) |
+| Hub pod reaches the API server | 4 | ✅ no Kubernetes credential and no route on 6443: the hub reaches the spawn API, which checks its token (audience `mip-notebook-operator`) and namespace ([notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md)) |
+| Argo CD controller changes Calico policies outside `mip-notebooks-system` | 1 + 4 | ✅ no cluster-wide write on default-tier policies; the Role for `mip-notebook-api-access` exists in that namespace only (smoke test checks both) |
 | Git runs a workload as the operator SA (`mip-argo-project-common` targets `mip-notebooks-system`) | 2 | ⚠ accepted, same trust model as the other out-of-band SAs; the repository is the trust root |
 | `default` AppProject misuse | 2 | ✅ deny-all |
 
