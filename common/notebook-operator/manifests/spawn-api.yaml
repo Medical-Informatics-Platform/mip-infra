@@ -1,6 +1,6 @@
 ---
 # Spawn API: the hubs start and stop notebooks through this HTTPS API instead of the Kubernetes
-# API (jupyterhub.spawner: operator-api; docs/notebooks-without-kubernetes-credentials.md). Same
+# API (jupyterhub.spawner: operator-api; docs/notebooks.md). Same
 # image as the controller (deployment.yaml) in --mode=spawn-api, under its own account
 # mip-notebook-spawn-api: Notebooks get/create/delete and token Secrets create where the
 # reconciler binds it, TokenReviews; no pods. A hub authenticates with a projected token for the

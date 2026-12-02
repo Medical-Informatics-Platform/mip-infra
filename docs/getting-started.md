@@ -70,16 +70,22 @@ kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/
 kubectl apply -f base/mip-infrastructure/notebook-operator/rbac.yaml
 ```
 
-Notebooks:
+For the notebooks:
 
-- The notebook CRDs come from the `mip` release tag pinned in `deployments/shared-apps/mip-stack/mip-stack.yaml`. Change them together with the image tag in `common/notebook-operator/manifests/deployment.yaml` and `spawn-api.yaml`.
-- `rbac.yaml` holds the operator namespace and accounts, the ClusterRoles of the operator and the spawn API, and the admission policies that confine the reconciler and the spawn API. It names no federation. It also holds the Role that lets `argocd-application-controller` write the Calico policy `mip-notebook-api-access`, in `mip-notebooks-system` only.
-- The reconciler CronJob (synced from `common/notebook-operator`) binds both ClusterRoles in every `federation-*` namespace labelled `mip.namespace-type=federation`, within five minutes. On a fresh cluster the operator pod waits in `CreateContainerConfigError` until that first run.
-- The same Application deploys the spawn API, with a certificate from a private cert-manager CA; the reconciler copies that CA into every federation. The hubs hold no Kubernetes credential. Design: [notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md).
-- Upgrading in place from an earlier setup (hand-applied hub RBAC or the former `notebook-api-proxy` / `mip-jupyterhub` setup):
-  1. Apply the `9.3.0` notebook CRDs and `base/mip-infrastructure/notebook-operator/rbac.yaml` above. Its Role `argocd-mip-notebook-api-access` is what lets Argo CD sync the Calico policy `mip-notebook-api-access`: until the file is applied, that sync fails as forbidden. The Argo CD overlay needs no reapply.
-  2. Wait for one reconciler run (`kubectl -n federation-<x> get rolebinding mip-notebook-operator mip-notebook-spawn-api` and `configmap mip-notebooks-ca`) **and** confirm Argo CD synced the replacement Calico policy (`kubectl -n mip-notebooks-system get networkpolicies.projectcalico.org mip-notebook-api-access`) before removing any old policy.
-  3. Only then delete the obsolete non-pruned objects — in every federation namespace: `kubectl -n federation-<x> delete --ignore-not-found role/jupyterhub rolebinding/jupyterhub rolebinding/mip-jupyterhub configmap/notebook-api-proxy-ca networkpolicy/allow-jupyterhub-to-kube-api`; cluster-wide: `kubectl delete --ignore-not-found clusterrole/mip-jupyterhub`; and in `mip-notebooks-system`: `kubectl -n mip-notebooks-system delete --ignore-not-found deploy/notebook-api-proxy svc/notebook-api-proxy configmap/notebook-api-proxy certificate/notebook-api-proxy networkpolicy/notebook-api-proxy networkpolicy/mip-notebook-operator`.
+- The two CRDs come from the `mip` release tag that
+  `deployments/shared-apps/mip-stack/mip-stack.yaml` pins. When the release changes, change
+  the CRDs together with the image tag in `common/notebook-operator/manifests/deployment.yaml`
+  and `spawn-api.yaml`.
+- `rbac.yaml` creates the namespace `mip-notebooks-system`, the accounts and ClusterRoles of
+  the operator, the spawn API and the reconciler, and the admission policies that limit the
+  reconciler and the spawn API. It names no federation. It also holds the Role that lets
+  `argocd-application-controller` write the Calico policy `mip-notebook-api-access` in
+  `mip-notebooks-system`.
+- The reconciler CronJob binds the ClusterRoles of the operator and the spawn API in every
+  namespace that is named `federation-*` and has the label `mip.namespace-type=federation`.
+  This takes at most five minutes. The operator pod waits in `CreateContainerConfigError`
+  until the first run.
+- How the parts work together: [notebooks.md](notebooks.md).
 
 `submariner-rbac.yaml` also creates the `submariner-operator` and
 `submariner-k8s-broker` namespaces and the RBAC of the PostSync hook that
@@ -136,7 +142,7 @@ MIP workloads expect the secrets listed below to exist **before** their Applicat
 | `keycloak-credentials` | `federation-<X>`         | Same, repeated per federation namespace   |
 | `mip-secret`           | `federation-<X>`         | Per-federation DB admin/user/password set |
 | `jupyterhub-crypt`     | `federation-<X>`         | JupyterHub `crypt-key`, per federation    |
-| `exaflow-rabbitmq`     | `federation-<X>`         | RabbitMQ broker of the federation (`username`, `password`, `url` for MIP 9.3.0+ and Exaflow 1.3.0+) |
+| `exaflow-rabbitmq`     | `federation-<X>`         | RabbitMQ of the federation: keys `username`, `password` and `url`. Needed from MIP 9.3.0 and Exaflow 1.3.0 |
 | `codex-llm`            | `mip-athena`             | Optional. Key `base-url`: the Jupyter AI (Codex) inference server URL ending in `/v1`, read only by `athena-proxy`; without it Codex is off |
 
 The `mip-secret` schema (one per federation):
@@ -157,7 +163,7 @@ stringData:
 
 ### Generate them safely
 
-[`scripts/gen_secrets.sh`](../scripts/gen_secrets.sh) interactively creates all required secrets for every `federation-*` namespace plus `mip-common-datacatalog`. Values are autogenerated (24-char alphanumeric, and 48-char hex for the RabbitMQ password so it fits in a URL); nothing is logged.
+[`scripts/gen_secrets.sh`](../scripts/gen_secrets.sh) interactively creates all required secrets for every `federation-*` namespace plus `mip-common-datacatalog`. The values are generated: 24 alphanumeric characters, or 48 hexadecimal characters for the RabbitMQ password, which must be safe in a URL. Nothing is logged.
 
 ```bash
 # from the repository root

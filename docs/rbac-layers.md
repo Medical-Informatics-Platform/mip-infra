@@ -1,215 +1,286 @@
-# RBAC & Privilege Map
+# RBAC layers
 
-> One page, four layers. Read top-down. Each layer narrows the layer above.
-> Every "⚠" marks a known gap or wider-than-necessary grant.
+This page tells who can do what in the cluster and where each right is defined.
+There are four layers.
 
-```
- ┌──────────────────────────────────────────────────────────────┐
- │ Layer 1 — Kubernetes ServiceAccount RBAC (ClusterRole)       │ what the SA *can* do
- ├──────────────────────────────────────────────────────────────┤
- │ Layer 2 — Argo CD AppProject (white/blacklist)               │ what an App is *allowed* to sync
- ├──────────────────────────────────────────────────────────────┤
- │ Layer 3 — Argo CD UI/API RBAC (argocd-rbac-cm)               │ who can drive Argo
- ├──────────────────────────────────────────────────────────────┤
- │ Layer 4 — Workload-internal RBAC (Role/RoleBinding shipped)  │ what each pod can do
- └──────────────────────────────────────────────────────────────┘
-```
+| Layer | Limits | Defined in |
+|---|---|---|
+| 1 | What the Argo CD ServiceAccounts can do in Kubernetes | [`argo-setup/patches/`](../argo-setup/patches/) |
+| 2 | What an Argo CD Application may sync, and to which namespaces | AppProjects in [`projects/`](../projects/) |
+| 3 | What a person can do in the Argo CD UI, API and CLI | `argocd-rbac-cm` and the `roles` of each AppProject |
+| 4 | What the workloads can do in Kubernetes | Files applied by hand in [`base/mip-infrastructure/`](../base/mip-infrastructure/) |
 
-The effective privilege of any sync is `Layer 1 ∩ Layer 2`.
-Defense-in-depth fails when Layer 1 is broader than Layer 2.
+A sync succeeds only when Layer 1 and Layer 2 both allow it. Argo CD checks
+Layer 2. Kubernetes checks Layer 1, so only Layer 1 limits what the ServiceAccount
+token of the controller can do.
 
----
+On this page *read* means get, list and watch. *Write* means create, update, patch
+and delete.
 
-## Layer 1 — ServiceAccount ClusterRoles
+## Layer 1: Argo CD ServiceAccounts
 
-Two SAs, both cluster-scoped. Sources:
-[`patch-argocd-application-controller-clusterrole.yaml`](../argo-setup/patches/patch-argocd-application-controller-clusterrole.yaml),
-[`patch-argocd-server-clusterrole.yaml`](../argo-setup/patches/patch-argocd-server-clusterrole.yaml).
+Argo CD runs in the namespace `argocd-mip-team`. The ClusterRoles of the upstream
+installation are replaced with narrower ones.
 
-### `argocd-application-controller` — does the actual sync writes
-| API group | Resources | Verbs | Notes |
-|---|---|---|---|
-| `*` | `*` | get/list/watch | needed for diff & health |
-| core | `namespaces`, `configmaps`, `secrets`, `services`, `serviceaccounts`, `pvc` | C/U/D/P | From upstream |
-| core | `pods` | **delete only** | tightened (was C/D/U/P) |
-| `apps` | deployments, statefulsets, daemonsets, replicasets | C/U/D/P | From upstream |
-| `batch` | jobs, cronjobs | C/U/D/P | From upstream |
-| `rbac.authorization.k8s.io` | roles, rolebindings | **none** | intentionally **not granted** — namespaced RBAC from charts is not synced (see Layer 4) |
-| `notebooks.mip.ebrains.eu` | notebookprofiles | C/U/D/P | NotebookProfile synced by `madgik/mip`; the spawn API's right on `notebooks` is out-of-band and bound per federation by the notebook RBAC reconciler (Layer 4) |
-| `networking.k8s.io` | ingresses, ingressclasses, networkpolicies | full | From upstream |
-| `cert-manager.io` | certificates, issuers, **clusterissuers** | C/U/D/P | only project that needs ClusterIssuer is `mip-common` |
-| `monitoring.coreos.com` | servicemonitors, prometheusrules | C/U/D/P | From upstream |
-| `apiextensions.k8s.io` | customresourcedefinitions | C/U/D/P | only ECK chart needs CRDs at install; `mip-common` and `mip-monitoring` whitelist them |
-| `admissionregistration.k8s.io` | mutating/validatingadmissionwebhooks | **none** | intentionally **not granted** — every AppProject blacklists Webhooks; if a future chart needs them, restore here AND whitelist in the AppProject in the same PR |
-| `submariner.io`, `operator.openshift.io`, `config.openshift.io`, `projectcalico.org`, `network.openshift.io` | submariners/gateways/clusters/dnses/networks/ippools/etc. | mixed | submariner-only |
-| `projectcalico.org` | tiers; `tier.globalnetworkpolicies` named `remote-clusters.*` | C/U/D/P | `mip-security` only: confinement of the Submariner remote CIDRs (`common/security/remote-clusters`); Calico's tiered-policy RBAC, no cluster-wide write on default-tier policies. The one default-tier policy Argo CD syncs, `mip-notebook-api-access`, is granted by a Role in `mip-notebooks-system` only (Layer 4, `../notebook-operator/rbac.yaml`) |
-| `multicluster.x-k8s.io` | serviceexports | C/U/D/P | hybrid federations export the aggregation server and controller to remote nodes |
-| ECK groups (`elasticsearch.k8s.elastic.co`, etc.) | elasticsearches, kibanas, beats, … | C/U/D/P/G/L/W | mip-monitoring-only |
+`argo-setup/` is applied by hand. Argo CD does not sync it. A change takes effect
+when the overlay is applied again, see
+[Bumping Argo CD](../argo-setup/README.md#bumping-argo-cd).
 
-### `argocd-server` — read-mostly, drives the UI
+### `argocd-application-controller`
+
+This account does the syncs. Source:
+[`patch-argocd-application-controller-clusterrole.yaml`](../argo-setup/patches/patch-argocd-application-controller-clusterrole.yaml).
+
 | API group | Resources | Verbs |
 |---|---|---|
-| core | events, namespaces, configmaps, **secrets**, services, pvc | get/list/watch |
-| core | pods, pods/log | G/L/W + delete + patch |
-| `argoproj.io` | applications, applicationsets, appprojects, workflows | G/L/W + delete + patch |
-| `apps` | deployments, replicasets, statefulsets, daemonsets | G/L/W + delete |
-| `batch` | jobs | G/L/W + create + delete |
-| `networking.k8s.io` | networkpolicies, ingresses, ingressclasses | G/L/W + delete + patch |
-| `cert-manager.io` | clusterissuers | **read-only** (tightened — was C/U/D/P) |
+| all | all | read |
+| core | configmaps, namespaces, persistentvolumeclaims, secrets, serviceaccounts, services | write |
+| core | pods | delete |
+| `apps` | deployments, statefulsets, daemonsets, replicasets | write |
+| `batch` | jobs, cronjobs | write |
+| `networking.k8s.io` | ingresses, ingressclasses, networkpolicies | write |
+| `gateway.networking.k8s.io` | gateways, gatewayclasses, referencegrants and the HTTP, gRPC, TLS, TCP and UDP routes | write |
+| `cert-manager.io` | certificates, issuers, clusterissuers | write |
+| `monitoring.coreos.com` | servicemonitors, prometheusrules | write |
+| `argoproj.io` | applications, applicationsets, appprojects | write |
+| `apiextensions.k8s.io` | customresourcedefinitions | write |
+| `notebooks.mip.ebrains.eu` | notebookprofiles | write |
+| `multicluster.x-k8s.io` | serviceexports | write |
+| ECK groups (`*.k8s.elastic.co`) | elasticsearches, kibanas, beats, apmservers, enterprisesearches, agents, agentpolicies, elasticmapsservers, elasticsearchautoscalings | write |
+| `projectcalico.org` | tiers | write |
+| `projectcalico.org` | `tier.globalnetworkpolicies` named `remote-clusters.*` | write |
+| Submariner support | `submariner.io` resources, Calico `ippools`, `nodes` and three OpenShift resources | see the file |
 
-**Layer 1 status:** fully reviewed. All four Argo CD SAs (controller, server,
-applicationset-controller, notifications-controller) are in scope:
-- `argocd-application-controller` and `argocd-server` ClusterRoles — tightened
-  vs upstream `*/*/*` (see tables above).
-- `argocd-applicationset-controller` ClusterRole — replaced with empty rules;
-  the upstream namespaced Role suffices since we never set
-  `application.namespaces`.
-- `argocd-notifications-controller` — no ClusterRole upstream; the namespaced
-  Role only reads its own `argocd-notifications-{cm,secret}` and writes back
-  to Application status. Kept as-is.
+Not granted, on purpose:
 
-The one residual *intentional* over-grant is CRD write on the controller, which
-exceeds most AppProject whitelists. Splitting it off would need a second SA;
-leaving as-is because Layer 2 still rejects CRDs everywhere except
-`mip-common`, `mip-monitoring`, and `submariner` (the three that need them).
-Namespaced `roles`/`rolebindings` are **not** granted at all: the SA cannot
-write RBAC in any namespace, whatever Layer 2 whitelists.
+- Roles, RoleBindings, ClusterRoles and ClusterRoleBindings. The controller cannot
+  sync RBAC from any chart. RBAC is applied by hand (Layer 4).
+- Admission webhook configurations.
+- Create and update of pods.
+- Write on Calico policies of the default tier. There is one exception, below.
 
----
+Calico checks policy writes on the pseudo-resources `tier.networkpolicies` and
+`tier.globalnetworkpolicies`. The resource name holds the tier: `remote-clusters.*`
+means every policy of the tier `remote-clusters`.
 
-## Layer 2 — AppProject white/blacklists
+One right of the controller is outside its ClusterRole. The Role
+`argocd-mip-notebook-api-access` in the namespace `mip-notebooks-system` allows it to
+write the Calico policy `mip-notebook-api-access` there. Update, patch and delete
+are limited to this policy name. A create request has no name, so the controller
+can create other default-tier Calico policies in this namespace. It cannot do so
+in any other namespace. The Role is in
+[`notebook-operator/rbac.yaml`](../base/mip-infrastructure/notebook-operator/rbac.yaml)
+and is applied by hand.
 
-Source of truth: [`projects/static/`](../projects/static/) and the per-fed template
-[`projects/templates/federation/`](../projects/templates/federation/).
+### `argocd-server`
 
-| Project | Destinations | Cluster writes allowed | Namespaced writes allowed | RBAC allowed |
-|---|---|---|---|---|
-| **mip-argo-project-infrastructure** | `argocd-mip-team` | `Namespace` | `Application`, `ApplicationSet`, `AppProject` | none |
-| **mip-argo-project-common** | `ingress-nginx`, `mip-common-datacatalog`, `mip-notebooks-system`, `mip-athena` | `Namespace`, `PV`, `IngressClass`, `GatewayClass`, `ClusterIssuer` | workload kinds + Ingress + Gateway API routes | ❌ blacklisted |
-| **mip-argo-project-monitoring** | `elastic-system` | none | workload kinds + Ingress + Gateway API routes + ECK CRs | ❌ blacklisted |
-| **mip-argo-project-federations** *(umbrella)* | `argocd-mip-team` | none | `Application` only | ❌ blacklisted |
-| **mip-argo-project-federation-`<name>`** *(per-fed, templated)* | `federation-<name>`, `argocd-mip-team` | `Namespace` | full workload set + Ingress + Gateway API routes + `NotebookProfile` | ❌ not whitelisted (hub binding by the notebook RBAC reconciler, Layer 4) |
-| **mip-argo-project-security** | `federation-*`, `mip-common-*`, `argocd-mip-team` (nominal, cluster-scoped objects only) | `Namespace`, Calico `Tier`, `GlobalNetworkPolicy` | `NetworkPolicy` (Kubernetes and Calico) | ❌ blacklisted |
-| **mip-argo-project-submariner** *(opted-out of lint)* | `submariner-k8s-broker`, `submariner-operator` | `CRD`, submariner.io CRs | full workload set | whitelisted at L2, **no L1 grant** (not synced) |
+This account serves the UI and the API. Source:
+[`patch-argocd-server-clusterrole.yaml`](../argo-setup/patches/patch-argocd-server-clusterrole.yaml).
 
-Every project also carries an explicit `clusterResourceBlacklist`:
-`ClusterRole`, `ClusterRoleBinding`, `Mutating/ValidatingWebhookConfiguration`, `CustomResourceDefinition`.
-**The submariner project allows `CRD` cluster-wide** (it has to). All others reject.
-
-A pre-commit hook
-([`.githooks/pre-commit`](../.githooks/pre-commit))
-fails the commit if any static AppProject lacks `Role`+`RoleBinding` in `namespaceResourceBlacklist`,
-unless the file has `# rbac-lint: ignore` near the top.
-
----
-
-## Layer 3 — Argo CD UI / API RBAC
-
-Configured via `argocd-rbac-cm` (not in this repo today — defaults to upstream).
-Project policies are declared inside each AppProject under `roles:`:
-
-| Group | Granted on | Verbs |
+| API group | Resources | Verbs |
 |---|---|---|
-| `argocd-admins` | every project's `<project>-admin` role | applications: get/create/update/delete/sync |
-| `argocd-operators` | most projects' `<project>-operator` role | applications: get/sync |
-| `argocd-developers` | federation projects' `federation-developer` role | applications: get/sync |
+| core | events, namespaces, configmaps, services, persistentvolumeclaims | read |
+| core | pods, pods/log | read, delete, patch |
+| `argoproj.io` | applications, applicationsets, appprojects, workflows | read, delete, patch |
+| `apps` | deployments, replicasets, statefulsets, daemonsets | read, delete |
+| `batch` | jobs | read, create, delete |
+| `networking.k8s.io` | networkpolicies, ingresses, ingressclasses | read, delete, patch |
+| `cert-manager.io` | clusterissuers | read |
+| ECK groups | all | read |
 
-⚠ **Gaps:**
-- `argocd-rbac-cm` itself isn't tracked in this repo — global policy (default role, scopes, OIDC group → policy mapping) is implicit and lives wherever Argo was bootstrapped.
-- `default` AppProject is correctly deny-all in [`base/argo-projects.yaml`](../base/argo-projects.yaml).
+It cannot read Secrets outside `argocd-mip-team`. The UI shows no manifest for
+Secrets of other namespaces.
 
----
+### Other components
 
-## Layer 4 — Workload-internal RBAC (managed out-of-band)
+- `argocd-applicationset-controller`: its ClusterRole has no rules. Every
+  Application and ApplicationSet is in `argocd-mip-team`, and the Role in that
+  namespace is enough. If `application.namespaces` is set one day, the ClusterRole
+  needs rules again.
+- The notifications controller, Dex, Redis and the repo server have no
+  ClusterRole.
 
-Cluster-scoped RBAC for workloads is **not** synced through Argo CD (Layer 2 forbids it).
-Instead it is shipped under [`base/mip-infrastructure/rbac/`](../base/mip-infrastructure/rbac/) and applied once at install time.
+## Layer 2: AppProjects
 
-| File | Subjects | Scope |
+Every Application belongs to one AppProject. The project lists the source
+repositories, the destination namespaces and the kinds that may be synced.
+
+*Workload set* in the table means: Application, Deployment, StatefulSet, DaemonSet,
+Job, CronJob, Service, ConfigMap, Secret, PersistentVolumeClaim, ServiceAccount,
+Pod, Ingress, NetworkPolicy and the Gateway API kinds.
+
+| Project | Destination namespaces | Cluster-scoped kinds | Namespaced kinds |
+|---|---|---|---|
+| `mip-argo-project-infrastructure` | `argocd-mip-team` | Namespace, Application, ApplicationSet, AppProject | Application, ApplicationSet, AppProject |
+| `mip-argo-project-common` | `mip-common-datacatalog`, `ingress-nginx`, `mip-notebooks-system`, `mip-athena` | Namespace, PersistentVolume, IngressClass, GatewayClass, ClusterIssuer | workload set, ServiceMonitor, PrometheusRule, Certificate, Issuer |
+| `mip-argo-project-monitoring` | `elastic-system` | Namespace | workload set, every kind of the ECK groups |
+| `mip-argo-project-federations` | `argocd-mip-team` | none | Application |
+| `mip-argo-project-<federation>`, one for each federation | the namespace of the federation, `argocd-mip-team` | Namespace | workload set, ReplicaSet, ServiceExport, NotebookProfile |
+| `mip-argo-project-security` | `federation-*`, `mip-common-*`, `mip-athena`, `mip-notebooks-system`, `argocd-mip-team` | Namespace, Calico Tier, Calico GlobalNetworkPolicy | NetworkPolicy of Kubernetes and of Calico |
+| `mip-argo-project-submariner` | `submariner-k8s-broker`, `submariner-operator` | CustomResourceDefinition, five `submariner.io` kinds | Deployment, DaemonSet, Job, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, three `submariner.io` kinds |
+| `default` | none | none | none |
+
+Where the projects come from:
+
+- [`projects/mip-infrastructure.yaml`](../projects/mip-infrastructure.yaml) is
+  applied by hand at bootstrap.
+- [`projects/static/`](../projects/static/) holds the fixed projects. The
+  ApplicationSet `mip-argo-projects` syncs them.
+- [`projects/templates/federation/`](../projects/templates/federation/) is a Helm
+  chart. The ApplicationSet `mip-argo-projects-of-federations` renders it once for
+  each federation directory.
+- `default` is in
+  [`base/argo-projects/argo-projects.yaml`](../base/argo-projects/argo-projects.yaml).
+  It denies everything, so an Application without a project syncs nothing.
+
+Blacklists:
+
+- Every project except `mip-argo-project-submariner` blacklists ClusterRole,
+  ClusterRoleBinding, the two admission webhook configurations and
+  CustomResourceDefinition.
+- The projects `common`, `federations`, `monitoring` and `security` also blacklist
+  Role and RoleBinding. The pre-commit hook requires this for every file in
+  `projects/static/`. A file can opt out with the comment `# rbac-lint: ignore`,
+  and the submariner project does.
+
+Where Layer 1 and Layer 2 differ, the narrower one decides:
+
+- CustomResourceDefinition: Layer 1 allows the write, but only the submariner
+  project allows the kind.
+- Role and RoleBinding: the submariner project allows them, Layer 1 does not.
+  They are not synced. They are in `submariner-rbac.yaml` (Layer 4).
+- Pod: several projects list the kind, Layer 1 allows only delete.
+- Calico NetworkPolicy: the security project allows it in all its namespaces,
+  Layer 1 only in `mip-notebooks-system`.
+
+## Layer 3: Argo CD users
+
+The global policy is in `argocd-rbac-cm`
+([`patch-argocd-rbac-cm.yaml`](../argo-setup/patches/patch-argocd-rbac-cm.yaml)).
+
+| Role | Group | Rights |
 |---|---|---|
-| `eck-beats-rbac.yaml` | `eck-filebeat`, `eck-metricbeat` SAs in `elastic-system` | ClusterRole + ClusterRoleBinding |
-| `haproxy-public-rbac.yaml` | `haproxy-public` SA in `ingress-nginx` | ClusterRole + ClusterRoleBinding **plus** namespaced Role + RoleBinding (leader-election in `ingress-nginx`) |
-| `submariner-rbac.yaml` | submariner gateway/operator/routeagent/lighthouse | mixed cluster + namespaced (submariner-k8s-broker, submariner-operator) |
-| `../notebook-operator/rbac.yaml` | `mip-notebook-operator`, `mip-notebook-spawn-api` and `mip-notebook-rbac-manager` SAs in `mip-notebooks-system`; the Argo CD `argocd-application-controller` SA, in that namespace only | ClusterRoles `mip-notebook-operator` (pods/PVCs create, no Secrets; the only component that creates notebook pods) and `mip-notebook-spawn-api` (`notebooks` get/create/delete, `secrets: create`, no pods; plus a ClusterRoleBinding for `tokenreviews` to check the hubs' tokens), both bound by **RoleBinding** in every federation namespace by the reconciler CronJob (`common/notebook-operator/manifests/reconcile.sh`), never cluster-wide; the hubs hold no Kubernetes credential (`jupyterhub.spawner: operator-api`, `jupyterhub.rbac.create: false`); the reconciler's ClusterRole (`namespaces` read, `rolebindings` write, `bind` on exactly those two ClusterRoles) and the `ValidatingAdmissionPolicy` that confines it; a second policy pins the spawn API's `secrets: create` to the Opaque `<notebook>-<uid>-token` Secret of the `jupyter-*` Notebook that owns it; the reconciler also copies the CA of the spawn API into each federation (ConfigMap `mip-notebooks-ca`, read from the cert-manager request status, never from a Secret; no cluster-wide ConfigMap read) under a third policy that pins its ConfigMap writes to that one PEM key; leader-election Role; Role `argocd-mip-notebook-api-access` in `mip-notebooks-system`, bound to the Argo CD controller: write on the Calico policy `mip-notebook-api-access` (update, patch and delete by name; create against the tier wildcard `default.*`, which a create cannot name, so the controller may create other default-tier policies in that namespace and in no other) |
-| `submariner-remote-admission.yaml` | per-remote broker accounts `cluster-<id>` in `submariner-k8s-broker` | namespaced Role `submariner-remote-cluster` plus two cluster-scoped `ValidatingAdmissionPolicy` objects and their bindings (ownership of broker objects, subnet pinning) |
+| `role:platform-admin` | `argocd-admins` | everything |
+| `role:platform-operator` | `argocd-operators` | get, sync and run actions on every Application; read logs; no exec |
+| `role:readonly` | every other user who is logged in | read |
 
-**Dynamic federation namespaces.** Nothing under Layer 4 names a federation. The CronJob
-`mip-notebook-rbac-manager` (synced by Argo CD from `common/notebook-operator`; account, Role,
-ClusterRole and policy out-of-band) binds the two notebook ClusterRoles in every namespace named
-`federation-*` that carries `mip.namespace-type=federation`, removes its bindings from any other
-namespace and maintains the operator's `WATCH_NAMESPACES` ConfigMap. The admission policy rejects
-any other roleRef, subject, binding name or namespace from that account, so a compromise of it
-cannot bind anything else anywhere; it may also restart the operator pod. The label is written by
-the Argo CD controller (`managedNamespaceMetadata` of the `federation-network-policies`
-ApplicationSet), which can only label its AppProject destination namespaces, where it already runs
-workloads; the name prefix is checked as well. `kubectl auth can-i create pods --as=system:serviceaccount:<ns>:jupyterhub -n <ns>`
-must answer `no` in every federation. Both policies use `failurePolicy: Fail`: a policy that no
-longer compiles denies the requests it matches (every RoleBinding write, every Secret create)
-for all callers until it is fixed or its binding deleted, which is why the kind smoke test checks
-`status.typeChecking` and exercises them before merge.
+Each AppProject adds roles for its own Applications, under `roles`:
 
-⚠ **No automated check** that these out-of-band files stay in sync with the Helm charts they were extracted from. Procedure for re-extracting after upstream chart bump is undocumented.
+| Role | Projects | Group | Rights on the Applications of the project |
+|---|---|---|---|
+| `<name>-admin` | all | `argocd-admins` | get, create, update, delete, sync |
+| `<name>-operator` | `common`, `monitoring`, `security` | `argocd-operators` | get, sync |
+| `federation-developer` | `federations` and each federation project | `argocd-developers` | get, sync |
 
-⚠ **Namespaced RBAC is not synced either** (Layer 1 grants no `roles`/`rolebindings`),
-so charts that ship their own `Role`/`RoleBinding` (`madgik/mip` JupyterHub,
-submariner broker/operator) must have that RBAC applied out-of-band here —
-their Layer-2 whitelists no longer imply a Layer-1 grant.
-The hubs hold no Kubernetes credential (`jupyterhub.spawner: operator-api`, `jupyterhub.rbac.create: false`): the spawn API creates the Notebooks and the notebook operator creates the pods, so neither the hub nor this controller holds `pods: create`, and the reconciler, not Argo CD, binds the operator and spawn API per federation. **Cluster-scoped** RBAC from any chart is still rejected by Layer 2 and fails the sync loudly, which is the desired behavior.
+A federation project also accepts the groups `<federation>-admins` and
+`<federation>-developers`.
 
----
+The groups come from the `groups` claim of the single sign-on token. This
+repository configures no single sign-on, and the group names are placeholders. The
+built-in `admin` account is enabled, and these policies do not limit it.
 
-## Quick "where could this go wrong" checklist
+## Layer 4: Workload RBAC, applied by hand
 
-| Concern | Layer | Status |
+Argo CD cannot sync RBAC. The RBAC that workloads need is in the files below. A
+cluster administrator applies them with `kubectl apply`, at installation and
+after every change of a file. The commands are in
+[getting-started.md](getting-started.md#3-apply-out-of-band-rbac).
+
+| File | For | Contents |
 |---|---|---|
-| App project tries to manage Roles in a fed namespace | 2 | ✅ blocked, lint enforces |
-| Someone hand-applies a ClusterRole using the controller SA | 1 | ✅ SA can't create ClusterRoles or Webhooks; CRDs intentional for the 3 projects that whitelist them |
-| External Helm chart upgrade introduces cluster-scoped RBAC | 2 | ✅ sync fails loudly |
-| External Helm chart upgrade introduces namespaced RBAC | 1 | ✅ sync fails loudly (SA holds no `roles`/`rolebindings`) |
-| Out-of-band install RBAC drifts from upstream chart | 4 | ⚠ no check |
-| UI user reads cluster-wide secrets | 1 + 3 | ✅ server cluster-wide secret read removed; only namespaced reads remain |
-| New AppProject forgets RBAC blacklist | 2 | ✅ pre-commit blocks |
-| New federation forgets notebook RBAC | 4 | ✅ nothing to add: bindings and watch list follow the namespace label |
-| Reconciler account compromised | 4 | ✅ admission policies limit it to the two notebook bindings and the CA ConfigMap in `federation-*` namespaces, plus its own state ConfigMap |
-| Hub pod reaches the API server | 4 | ✅ no Kubernetes credential and no route on 6443: the hub reaches the spawn API, which checks its token (audience `mip-notebook-operator`) and namespace ([notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md)) |
-| Argo CD controller changes Calico policies outside `mip-notebooks-system` | 1 + 4 | ✅ no cluster-wide write on default-tier policies; the Role for `mip-notebook-api-access` exists in that namespace only (smoke test checks both) |
-| Git runs a workload as the operator SA (`mip-argo-project-common` targets `mip-notebooks-system`) | 2 | ⚠ accepted, same trust model as the other out-of-band SAs; the repository is the trust root |
-| `default` AppProject misuse | 2 | ✅ deny-all |
+| [`rbac/eck-beats-rbac.yaml`](../base/mip-infrastructure/rbac/eck-beats-rbac.yaml) | Filebeat and Metricbeat in `elastic-system` | ClusterRoles `eck-filebeat` and `eck-metricbeat` with their bindings |
+| [`rbac/haproxy-public-rbac.yaml`](../base/mip-infrastructure/rbac/haproxy-public-rbac.yaml) | HAProxy ingress controller in `ingress-nginx` | ServiceAccount `haproxy-public`, a ClusterRole with its binding, a Role for leader election |
+| [`rbac/submariner-rbac.yaml`](../base/mip-infrastructure/rbac/submariner-rbac.yaml) | Submariner operator, gateway, route agent and Lighthouse | The namespaces `submariner-operator` and `submariner-k8s-broker`, ClusterRoles, and Roles in both namespaces |
+| [`rbac/submariner-remote-admission.yaml`](../base/mip-infrastructure/rbac/submariner-remote-admission.yaml) | The accounts `cluster-<id>` of remote clusters in `submariner-k8s-broker` | Role `submariner-remote-cluster` and two admission policies: a remote cluster can write only its own broker objects, and only the subnets recorded at its enrollment |
+| [`notebook-operator/rbac.yaml`](../base/mip-infrastructure/notebook-operator/rbac.yaml) | Notebook operator, spawn API and RBAC reconciler in `mip-notebooks-system`; the Argo CD controller | See below. The Role of the Argo CD controller is described in Layer 1 |
 
-## Glossary
+### Notebooks
 
-- **C/U/D/P** = create / update / delete / patch
-- **G/L/W** = get / list / watch
-- **Layer-2 scope** is enforced at sync time by Argo CD; the SA *could* still touch resources outside it if invoked directly.
+Each federation runs a JupyterHub. The hub has no Kubernetes credential. A
+notebook starts like this:
 
----
+1. The hub asks the spawn API for a notebook. The spawn API checks the token of
+   the hub with a TokenReview.
+2. The spawn API creates a `Notebook` object and its token Secret in the
+   namespace of the federation.
+3. The notebook operator creates the pod and the volume claim. No other account
+   creates notebook pods.
 
-Pinned at Argo CD (../argo-setup/patches/kustomization.yaml). To bump:
-edit the tag, run `bash scripts/check-upstream-argo-clusterroles.sh --update`,
-review the diff, commit snapshot + tag together.
+The three accounts are in `mip-notebooks-system`:
 
-## Open hardening TODOs
+| Account | Rights | Where |
+|---|---|---|
+| `mip-notebook-spawn-api` | Notebook: get, create, delete. Secret: create | each federation namespace |
+| | TokenReview: create | cluster |
+| `mip-notebook-operator` | Pod and PersistentVolumeClaim: create, read. Notebook and NotebookProfile: read. Notebook status: update | each federation namespace |
+| `mip-notebook-rbac-manager` | RoleBinding: create, list; update and delete of the two bindings above. `bind` on the two ClusterRoles above. ConfigMap: create; update and delete of `mip-notebooks-ca`. Namespace: get, list | cluster |
+| | Its state ConfigMap, list and delete of pods, read of CertificateRequests | `mip-notebooks-system` |
 
-### Security
-- **SSO + disable local `admin`.** Today every operator shares the admin
-  password and bypasses [argocd-rbac-cm](../argo-setup/patches/patch-argocd-rbac-cm.yaml).
-  Configure Dex (or direct OIDC) in [argocd-cm](../argo-setup/patches/patch-argocd-cm.yaml),
-  populate the client secret via the secrets workflow, set `admin.enabled: "false"`,
-  and replace the placeholder group names (`argocd-admins`, `argocd-operators`)
-  in the rbac-cm with real OIDC group claims.
-- **CI diff check for upstream Argo CD ClusterRoles** ✅ done.
-  [`scripts/check-upstream-argo-clusterroles.sh`](../scripts/check-upstream-argo-clusterroles.sh)
-  compares against the snapshot in
-  [`argo-setup/upstream-snapshot/clusterroles.yaml`](../argo-setup/upstream-snapshot/clusterroles.yaml);
-  workflow [`argo-clusterroles-drift.yml`](../.github/workflows/argo-clusterroles-drift.yml)
-  runs it on every PR that touches argo-setup and weekly on a cron.
-- **Track `argocd-secret` bootstrap** end-to-end (signing key, repo creds,
-  OIDC client secret) — currently only [`scripts/gen_secrets.sh`](../scripts/gen_secrets.sh)
-  exists; no glue between it and the install flow.
+`mip-notebook-rbac-manager` is the reconciler. It runs as a CronJob that Argo CD
+syncs from `common/notebook-operator`. A federation namespace is a namespace with
+a name `federation-*` and the label `mip.namespace-type=federation`. In each of
+them the reconciler:
 
-### Operability
-- **Renovate for the upstream Argo tag** — done. A `customManagers` entry in
-  [`renovate.json5`](../renovate.json5) tracks the pinned tag in
-  [patches/kustomization.yaml](../argo-setup/patches/kustomization.yaml) and opens
-  the bump PR automatically; the [Bumping Argo CD](../argo-setup/README.md#bumping-argo-cd)
-  procedure still applies to review and reconcile the ClusterRole diff.
+- binds the ClusterRoles `mip-notebook-spawn-api` and `mip-notebook-operator` with
+  a RoleBinding,
+- copies the certificate authority of the spawn API to the ConfigMap
+  `mip-notebooks-ca`.
+
+It removes both from every other namespace. It also keeps the list of namespaces
+the operator watches, and restarts the operator when the list changes. A new
+federation needs no RBAC step. Argo CD sets the label through the ApplicationSet
+`federation-network-policies`.
+
+RBAC cannot limit a create by name. Three admission policies
+(ValidatingAdmissionPolicy) set the limits instead:
+
+| Policy | Limit |
+|---|---|
+| `mip-notebook-rbac-manager` | The reconciler writes only the two RoleBindings, only in federation namespaces, with the fixed ClusterRole and account |
+| `mip-notebook-rbac-manager-configmaps` | The reconciler writes only `mip-notebooks-ca` with the one key `ca.crt` in federation namespaces, and its own state ConfigMap |
+| `mip-jupyterhub-secrets` | The spawn API creates only the Opaque Secret `<notebook>-<uid>-token` that is owned by a Notebook named `jupyter-*` |
+
+The policies use `failurePolicy: Fail`. If a policy does not compile, the API
+server denies every request that the policy matches, from every user, until the
+policy is fixed or its binding is deleted.
+
+The design is described in
+[notebooks.md](notebooks.md).
+
+## Checks
+
+| Check | Verifies | Runs |
+|---|---|---|
+| [`.githooks/pre-commit`](../.githooks/pre-commit) | Every project in `projects/static/` blacklists Role and RoleBinding | At commit, after `git config core.hooksPath .githooks` |
+| [`scripts/kind-argo-test.sh`](../scripts/kind-argo-test.sh) | Applies `argo-setup` on a kind cluster and tests the rights on this page: the ClusterRoles, the `default` project, the notebook reconciler and the admission policies | In CI on pull requests that touch these files. Also locally, see [testing.md](testing.md) |
+| [`scripts/check-upstream-argo-clusterroles.sh`](../scripts/check-upstream-argo-clusterroles.sh) | The upstream ClusterRoles of Argo CD are the same as the reviewed copy in `argo-setup/upstream-snapshot/`. Our ClusterRoles replace the upstream ones, so without this check a new upstream rule would be lost silently | In CI on pull requests that touch the ClusterRoles, and weekly |
+
+## When you change something
+
+- Argo CD must sync a new kind: add the write rule to the ClusterRole of the
+  controller and add the kind to the whitelist of the AppProject, in the same pull
+  request. Then apply `argo-setup` again.
+- A chart contains RBAC: the sync fails. Turn the RBAC off in the chart values
+  if the chart has a value for it, put the RBAC in a file under
+  `base/mip-infrastructure/` and apply the file by hand.
+- A new fixed AppProject: add the file under `projects/static/`, add the project
+  to the list in `base/argo-projects/argo-projects.yaml`, and blacklist Role and
+  RoleBinding.
+- A new Argo CD version: follow
+  [Bumping Argo CD](../argo-setup/README.md#bumping-argo-cd). If upstream changed
+  its ClusterRoles, the ClusterRole check fails until the change is reviewed and
+  the copy in `argo-setup/upstream-snapshot/` is updated.
+
+## Known gaps
+
+- No single sign-on is configured. The built-in `admin` account is enabled, and
+  the Layer 3 policies do not limit it.
+- The controller can write CustomResourceDefinitions (Layer 1), but only the
+  submariner project needs it.
+- The controller can create other default-tier Calico policies in
+  `mip-notebooks-system`.
+- `mip-argo-project-common` has `mip-notebooks-system` as a destination. A
+  workload that git defines for this namespace can run with a notebook account.
+  This is accepted: the repository is trusted.
+- Parts of Layer 4 are copied from upstream charts, for example the Submariner
+  RBAC. Nothing checks that they still match the chart version in use.

@@ -64,7 +64,7 @@ argocd app delete "${SAFE_BRANCH_NAME}-argo-projects"    --yes
 4. Adjust per-federation values in `customizations/`.
 5. Commit and push to the branch the ApplicationSet tracks. The `mip-infrastructure` ApplicationSet auto-discovers the new directory and creates the wrapper Application; `argo-projects` ApplicationSet creates the matching `mip-argo-project-federation-<name>` AppProject.
 6. Provision the per-federation secrets — see [getting-started.md §6](getting-started.md#6-provision-required-secrets).
-7. Notebooks need no RBAC step: within five minutes the `mip-notebook-rbac-manager` CronJob binds the notebook operator and the spawn API in the new namespace and adds it to the operator's watch list. Check with `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-notebook-spawn-api`.
+7. Notebooks need no RBAC step. Within five minutes the `mip-notebook-rbac-manager` CronJob binds the notebook operator and the spawn API in the new namespace, and adds the namespace to the watch list of the operator. Check with `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-notebook-spawn-api`.
 
 ### Hybrid federation (controller here, workers on remote nodes)
 
@@ -77,30 +77,30 @@ argocd app delete "${SAFE_BRANCH_NAME}-argo-projects"    --yes
 
 ## The notebook spawn API
 
-The hubs hold no Kubernetes credential: they ask the spawn API in `mip-notebooks-system`
-(`common/notebook-operator/manifests/spawn-api.yaml`) for notebooks, and the notebook operator
-builds the pods. The reconciler copies the spawn API's CA into every federation as ConfigMap
-`mip-notebooks-ca`. Design: [notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md).
+The hubs hold no Kubernetes credential. They ask the spawn API in `mip-notebooks-system` for
+notebooks, and the notebook operator creates the pods. How it works:
+[notebooks.md](notebooks.md).
 
-1. Check the spawn API: `kubectl -n mip-notebooks-system get deploy mip-notebook-spawn-api certificate mip-notebook-spawn-api`
-   and `kubectl -n federation-<x> get configmap mip-notebooks-ca`.
-2. Spawn a notebook. The hub's token is projected with the audience `mip-notebook-operator`, so
-   the API server refuses it; only the spawn API accepts it.
-3. Confirm the hub holds no Kubernetes rights:
-   `kubectl -n federation-<x> auth can-i create notebooks.notebooks.mip.ebrains.eu --as=system:serviceaccount:federation-<x>:jupyterhub`
-   and `kubectl -n federation-<x> auth can-i create secrets --as=system:serviceaccount:federation-<x>:jupyterhub`
-   both answer `no`.
+To check a running setup:
 
-## Upgrading Exaflow to 1.4.0 in place
+1. The spawn API runs and has its certificate, and the federation has the certificate
+   authority:
 
-Because `exareme2` does not enable automatic Argo CD pruning, syncing from Exaflow 1.2.1 to 1.4.0 leaves the removed `exaflow-globalworker` StatefulSet and Service running in each federation namespace (where the pod still matches the 1.4.0 `app: exaflow-worker` discovery Service and keeps the Application `OutOfSync`). After syncing 1.4.0, remove the obsolete workload and Service in every federation namespace:
+   ```bash
+   kubectl -n mip-notebooks-system get deploy mip-notebook-spawn-api
+   kubectl -n mip-notebooks-system get certificate mip-notebook-spawn-api
+   kubectl -n federation-<x> get configmap mip-notebooks-ca
+   ```
 
-```bash
-kubectl -n federation-<name> delete --ignore-not-found \
-  statefulset/exaflow-globalworker svc/exaflow-globalworker
-```
+2. A notebook starts from the hub.
+3. The hub account has no rights in Kubernetes. Both commands must answer `no`:
 
-Deleting the StatefulSet leaves its `csv-data-exaflow-globalworker-*` PVCs intact; inspect or back up any retained data before removing those PVCs manually.
+   ```bash
+   kubectl -n federation-<x> auth can-i create notebooks.notebooks.mip.ebrains.eu \
+     --as=system:serviceaccount:federation-<x>:jupyterhub
+   kubectl -n federation-<x> auth can-i create secrets \
+     --as=system:serviceaccount:federation-<x>:jupyterhub
+   ```
 
 ## Adding a remote node to a hybrid federation
 
