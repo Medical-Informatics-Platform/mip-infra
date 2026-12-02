@@ -60,7 +60,7 @@ subjects:
 ---
 # Spawn API (operator image, --mode=spawn-api; common/notebook-operator/manifests/spawn-api.yaml):
 # the hubs start and stop notebooks through its HTTPS API, so they need no Kubernetes credential
-# (docs/notebooks-without-kubernetes-credentials.md). Its own account, never the controller's:
+# (docs/notebooks.md). Its own account, never the controller's:
 # the controller creates pods in every federation and has no listener.
 apiVersion: v1
 kind: ServiceAccount

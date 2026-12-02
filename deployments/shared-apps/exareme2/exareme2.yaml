@@ -27,6 +27,6 @@ spec:
   syncPolicy:
     syncOptions: [CreateNamespace=true, ApplyOutOfSyncOnly=true]
     automated:
-      # No automatic prune; in-place 1.2.1 -> 1.4.0 upgrades must delete the obsolete
-      # exaflow-globalworker StatefulSet and Service (retaining PVCs) — see docs/operations.md.
+      # No automatic prune: an object that a new chart version drops stays in the cluster
+      # until it is deleted by hand.
       selfHeal: true

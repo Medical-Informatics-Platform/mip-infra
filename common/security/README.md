@@ -36,19 +36,24 @@ The diagram above shows the network isolation architecture with:
 - DNS queries to `kube-system` (UDP/TCP port 53)
 - External HTTP (port 80) and HTTPS (port 443)
 
-**Notebook pods** (`component: singleuser-server`) are left out of these rules and get their
-own in `federation/templates/notebook-network-policy.yaml`: ingress only from the hub (8888)
-and egress only to the hub API (8081), platform-backend (8080), DNS and the Jupyter AI proxy
-(`allow-notebook-to-codex-llm`), with no external HTTP or HTTPS. A NetworkPolicy can only
-add access, so leaving them out of the namespace-wide rules is the only way to take the
-internet away. User code and the shared examples run there next to the user's platform token, so they
-cannot post it out directly; `%pip install` and other downloads fail. DNS still resolves
-outside names.
+**Notebook pods** (`component: singleuser-server`) are not covered by these rules. They have
+their own rules in `federation/templates/notebook-network-policy.yaml`:
 
-The namespace-wide rules open every other pod to the whole namespace, so a policy on an Exaflow pod
-cannot keep notebooks out. Only the notebooks' own egress does: they reach neither Exaflow, nor
-the backend database, nor each other. Check from a notebook terminal; this must time out, not fail
-name resolution:
+- Ingress: from the hub, on port 8888.
+- Egress: to the hub API (8081), to `platform-backend` (8080), to DNS, and to the Jupyter AI
+  proxy in `mip-athena` (`allow-notebook-to-codex-llm`).
+- No external HTTP or HTTPS. `%pip install` and other downloads fail. DNS still resolves
+  outside names.
+
+A notebook runs user code and the shared examples, and it can get the platform token of its
+user. It must not be able to send the token out, so it has no internet access. A
+NetworkPolicy can only add access. This is why the notebook pods are left out of the
+namespace-wide rules: a rule on top of them could not take the internet away.
+
+The namespace-wide rules open every other pod to the whole namespace. A policy on an Exaflow
+pod cannot keep the notebooks out. Only the egress rules of the notebooks do that: a notebook
+reaches neither Exaflow, nor the database of the backend, nor another notebook. To check, run
+this in a notebook terminal. It must time out. It must not fail on name resolution.
 
 ```bash
 curl -m 5 http://exaflow-controller-service:5000/healthcheck
@@ -91,14 +96,27 @@ generators:
 
 Each gets the namespace isolation and default-deny policies of
 `common-templates`, plus a namespace-specific block in the same template:
-- `mip-athena` admits only federation notebook pods, and only `athena-proxy` reaches the inference server (`athenaProxy.upstream` in `common-templates/values.yaml`).
-- `mip-notebooks-system`: the operator, the RBAC reconciler and the spawn API reach the API server, and the hub pods of the federations reach the spawn API on 8443. The namespace has no HTTP or HTTPS egress (`networkPolicy.noExternalEgress`).
+
+- `mip-athena`: only the notebook pods of the federations can connect, and only
+  `athena-proxy` reaches the inference server (`athenaProxy.upstream` in
+  `common-templates/values.yaml`).
+- `mip-notebooks-system`: the operator, the RBAC reconciler and the spawn API reach the API
+  server. The hub pods of the federations reach the spawn API on port 8443. The namespace
+  has no HTTP or HTTPS egress (`networkPolicy.noExternalEgress`).
 
 ### API server egress
 
-The notebook operator, its RBAC reconciler and the spawn API in `mip-notebooks-system` talk to the Kubernetes API; the federation hubs do not. The Calico policy `mip-notebook-api-access` lets only these three accounts reach the API server, by the Service `default/kubernetes`. Calico follows the endpoints of that Service, so no control-plane address is kept in git. Argo CD may write Calico policies in that namespace only: the Role is applied out-of-band with `base/mip-infrastructure/notebook-operator/rbac.yaml`, and the controller's ClusterRole grants nothing on policies of the default tier.
+Three components in `mip-notebooks-system` talk to the Kubernetes API: the notebook
+operator, the RBAC reconciler and the spawn API. The hubs of the federations do not.
 
-The hub pods reach only the spawn API, on 8443 (`common/notebook-operator/manifests/spawn-api.yaml`). They hold no Kubernetes credential and have no path to the API server. Design: [notebooks-without-kubernetes-credentials.md](../../docs/notebooks-without-kubernetes-credentials.md).
+- The Calico policy `mip-notebook-api-access` lets these three reach the API server through
+  the Service `default/kubernetes`, and nothing else. Calico follows the endpoints of the
+  Service, so git holds no control-plane address.
+- The hub pods reach only the spawn API, on port 8443. They hold no Kubernetes credential.
+- Argo CD can write Calico policies only in this namespace. The Role for it is in
+  `base/mip-infrastructure/notebook-operator/rbac.yaml` and is applied by hand.
+
+How the notebooks work: [notebooks.md](../../docs/notebooks.md).
 
 Federation access control for those namespaces is configured via `common-templates/values.yaml`:
 
