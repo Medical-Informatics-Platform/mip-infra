@@ -89,6 +89,17 @@ before any hub uses it; the hub side needs the `madgik/mip` chart value
 3. Set `apiServer.hubDirect: false` in `common/security/federation/values.yaml`; sync; spawn
    again. The hub can no longer reach the API server directly.
 
+## Upgrading Exaflow to 1.4.0 in place
+
+Because `exareme2` does not enable automatic Argo CD pruning, syncing from Exaflow 1.2.1 to 1.4.0 leaves the removed `exaflow-globalworker` StatefulSet and Service running in each federation namespace (where the pod still matches the 1.4.0 `app: exaflow-worker` discovery Service and keeps the Application `OutOfSync`). After syncing 1.4.0, remove the obsolete workload and Service in every federation namespace:
+
+```bash
+kubectl -n federation-<name> delete --ignore-not-found \
+  statefulset/exaflow-globalworker svc/exaflow-globalworker
+```
+
+Deleting the StatefulSet leaves its `csv-data-exaflow-globalworker-*` PVCs intact; inspect or back up any retained data before removing those PVCs manually.
+
 ## Adding a remote node to a hybrid federation
 
 See [hybrid-federations.md](hybrid-federations.md#adding-a-remote-node) and the step-by-step runbook in `deployments/hybrid/federations/<federation>/remote-node/README.md`.
