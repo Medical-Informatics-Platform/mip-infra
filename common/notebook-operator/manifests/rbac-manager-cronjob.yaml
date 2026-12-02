@@ -1,5 +1,5 @@
 ---
-# Binds the notebook operator and JupyterHub in every federation namespace and keeps the
+# Binds the notebook operator and the spawn API in every federation namespace and keeps the
 # operator's watch list current: reconcile.sh, mounted from the ConfigMap of the same name.
 # Account, ClusterRole, Role and the admission policies that confine the account are applied
 # out-of-band from base/mip-infrastructure/notebook-operator/rbac.yaml.

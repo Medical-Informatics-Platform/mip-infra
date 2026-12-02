@@ -94,7 +94,11 @@ rules:
   # (common/security/remote-clusters, project mip-argo-project-security).
   # Calico authorises policies inside a tier through the pseudo-resource
   # tier.globalnetworkpolicies with the tier-qualified name; nothing is
-  # granted on policies of the default tier. Reads come from rule 1.
+  # granted here on policies of the default tier. The one such policy Argo CD
+  # syncs, mip-notebook-api-access, has its grant in a Role of its namespace,
+  # applied out-of-band: a rule here would cover every namespace
+  # (base/mip-infrastructure/notebook-operator/rbac.yaml). Reads come from
+  # rule 1.
   - apiGroups: [projectcalico.org]
     resources: [tiers]
     verbs: [create, delete, patch, update]

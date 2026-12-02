@@ -64,7 +64,7 @@ argocd app delete "${SAFE_BRANCH_NAME}-argo-projects"    --yes
 4. Adjust per-federation values in `customizations/`.
 5. Commit and push to the branch the ApplicationSet tracks. The `mip-infrastructure` ApplicationSet auto-discovers the new directory and creates the wrapper Application; `argo-projects` ApplicationSet creates the matching `mip-argo-project-federation-<name>` AppProject.
 6. Provision the per-federation secrets — see [getting-started.md §6](getting-started.md#6-provision-required-secrets).
-7. Notebooks need no RBAC step: within five minutes the `mip-notebook-rbac-manager` CronJob binds the notebook operator and JupyterHub in the new namespace and adds it to the operator's watch list. Check with `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-jupyterhub`.
+7. Notebooks need no RBAC step: within five minutes the `mip-notebook-rbac-manager` CronJob binds the notebook operator and the spawn API in the new namespace and adds it to the operator's watch list. Check with `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-notebook-spawn-api`.
 
 ### Hybrid federation (controller here, workers on remote nodes)
 
@@ -75,19 +75,21 @@ argocd app delete "${SAFE_BRANCH_NAME}-argo-projects"    --yes
 5. Join each remote node — see [hybrid-federations.md](hybrid-federations.md).
 6. Notebook RBAC follows the namespace label as for a local federation (step 7 above).
 
-## Switching the hub to the notebook API proxy
+## The notebook spawn API
 
-The proxy (`common/notebook-operator/manifests/api-proxy.yaml`) is deployed and verified
-before any hub uses it; the hub side needs the `madgik/mip` chart value
-`jupyterhub.apiProxy` (see
-[how-to-implement-the-notebook-properly.md](../how-to-implement-the-notebook-properly.md)).
+The hubs hold no Kubernetes credential: they ask the spawn API in `mip-notebooks-system`
+(`common/notebook-operator/manifests/spawn-api.yaml`) for notebooks, and the notebook operator
+builds the pods. The reconciler copies the spawn API's CA into every federation as ConfigMap
+`mip-notebooks-ca`. Design: [notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md).
 
-1. Check the proxy: `kubectl -n mip-notebooks-system get deploy notebook-api-proxy certificate notebook-api-proxy`
-   and `kubectl -n federation-<x> get configmap notebook-api-proxy-ca`.
-2. Set `jupyterhub.apiProxy.enabled: true` in `deployments/shared-apps/mip-stack/values.yaml`;
-   sync; spawn a notebook.
-3. Set `apiServer.hubDirect: false` in `common/security/federation/values.yaml`; sync; spawn
-   again. The hub can no longer reach the API server directly.
+1. Check the spawn API: `kubectl -n mip-notebooks-system get deploy mip-notebook-spawn-api certificate mip-notebook-spawn-api`
+   and `kubectl -n federation-<x> get configmap mip-notebooks-ca`.
+2. Spawn a notebook. The hub's token is projected with the audience `mip-notebook-operator`, so
+   the API server refuses it; only the spawn API accepts it.
+3. Confirm the hub holds no Kubernetes rights:
+   `kubectl -n federation-<x> auth can-i create notebooks.notebooks.mip.ebrains.eu --as=system:serviceaccount:federation-<x>:jupyterhub`
+   and `kubectl -n federation-<x> auth can-i create secrets --as=system:serviceaccount:federation-<x>:jupyterhub`
+   both answer `no`.
 
 ## Upgrading Exaflow to 1.4.0 in place
 

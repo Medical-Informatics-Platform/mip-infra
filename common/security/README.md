@@ -37,13 +37,22 @@ The diagram above shows the network isolation architecture with:
 - External HTTP (port 80) and HTTPS (port 443)
 
 **Notebook pods** (`component: singleuser-server`) are left out of these rules and get their
-own in `federation/templates/notebook-network-policy.yaml`: the same ingress from the namespace
-and egress to the namespace and DNS (`allow-notebook-within-namespace`), plus the Jupyter AI
-proxy (`allow-notebook-to-codex-llm`), but no external HTTP or HTTPS. A NetworkPolicy can only
+own in `federation/templates/notebook-network-policy.yaml`: ingress only from the hub (8888)
+and egress only to the hub API (8081), platform-backend (8080), DNS and the Jupyter AI proxy
+(`allow-notebook-to-codex-llm`), with no external HTTP or HTTPS. A NetworkPolicy can only
 add access, so leaving them out of the namespace-wide rules is the only way to take the
 internet away. User code and the shared examples run there next to the user's platform token, so they
 cannot post it out directly; `%pip install` and other downloads fail. DNS still resolves
 outside names.
+
+The namespace-wide rules open every other pod to the whole namespace, so a policy on an Exaflow pod
+cannot keep notebooks out. Only the notebooks' own egress does: they reach neither Exaflow, nor
+the backend database, nor each other. Check from a notebook terminal; this must time out, not fail
+name resolution:
+
+```bash
+curl -m 5 http://exaflow-controller-service:5000/healthcheck
+```
 
 ### Common Namespaces (`mip-common-*`)
 
@@ -82,36 +91,14 @@ generators:
 
 Each gets the namespace isolation and default-deny policies of
 `common-templates`, plus a namespace-specific block in the same template:
-`mip-athena` admits only federation notebook pods and lets only `athena-proxy`
-reach the inference server (`athenaProxy.upstream` in `common-templates/values.yaml`);
-`mip-notebooks-system` lets the operator and the `mip-notebook-rbac-manager` CronJob reach the API server on 6443.
+- `mip-athena` admits only federation notebook pods, and only `athena-proxy` reaches the inference server (`athenaProxy.upstream` in `common-templates/values.yaml`).
+- `mip-notebooks-system`: the operator, the RBAC reconciler and the spawn API reach the API server, and the hub pods of the federations reach the spawn API on 8443. The namespace has no HTTP or HTTPS egress (`networkPolicy.noExternalEgress`).
 
-### API server egress (`apiServer.cidrs`)
+### API server egress
 
-The JupyterHub pod of every federation, the notebook operator and its RBAC reconciler in
-`mip-notebooks-system` talk to the Kubernetes API. NetworkPolicy is evaluated after the
-`kubernetes` Service DNAT, so the egress rules on TCP 6443 see the control-plane node
-addresses, not the Service address. `apiServer.cidrs` in `federation/values.yaml` and
-`common-templates/values.yaml` limits those rules to the listed addresses; an empty list admits
-any address on 6443. Both files must carry the same list (the e2e render job compares them).
-Read the addresses from the cluster, and update the list when control-plane nodes change:
+The notebook operator, its RBAC reconciler and the spawn API in `mip-notebooks-system` talk to the Kubernetes API; the federation hubs do not. The Calico policy `mip-notebook-api-access` lets only these three accounts reach the API server, by the Service `default/kubernetes`. Calico follows the endpoints of that Service, so no control-plane address is kept in git. Argo CD may write Calico policies in that namespace only: the Role is applied out-of-band with `base/mip-infrastructure/notebook-operator/rbac.yaml`, and the controller's ClusterRole grants nothing on policies of the default tier.
 
-```bash
-kubectl get endpointslices -n default -l kubernetes.io/service-name=kubernetes \
-  -o jsonpath='{range .items[*].endpoints[*]}{.addresses[0]}/32{"\n"}{end}'
-```
-
-`deployments/hybrid/federations/federation-Z/enrollment/check-central.sh` compares the list
-with the live endpoints on every run and fails when an endpoint is not covered.
-
-The JupyterHub pod may always reach the notebook API proxy in `mip-notebooks-system` on 8443
-(`common/notebook-operator/manifests/api-proxy.yaml`). `apiServer.hubDirect` in
-`federation/values.yaml` additionally keeps the pinned 6443 rule; set it to `false` once every
-hub talks through the proxy. The policy keeps its name in both states so Argo CD updates it in
-place. The `mip-notebooks-system` block admits the hub pods of federation namespaces to the
-proxy, lets the proxy reach the API server, and gives that namespace no external HTTP or HTTPS
-egress at all (`networkPolicy.noExternalEgress`). The switch and the step after it are described
-in [`how-to-implement-the-notebook-properly.md`](../../how-to-implement-the-notebook-properly.md).
+The hub pods reach only the spawn API, on 8443 (`common/notebook-operator/manifests/spawn-api.yaml`). They hold no Kubernetes credential and have no path to the API server. Design: [notebooks-without-kubernetes-credentials.md](../../docs/notebooks-without-kubernetes-credentials.md).
 
 Federation access control for those namespaces is configured via `common-templates/values.yaml`:
 

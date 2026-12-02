@@ -70,27 +70,16 @@ kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/
 kubectl apply -f base/mip-infrastructure/notebook-operator/rbac.yaml
 ```
 
-The notebook operator CRDs come from the `mip` release tag pinned in
-`deployments/shared-apps/mip-stack/mip-stack.yaml`; bump them with the image tag in
-`common/notebook-operator/manifests/deployment.yaml`. `rbac.yaml` holds the
-operator namespace, the ServiceAccounts, the two notebook ClusterRoles, the
-reconciler account and the admission policies that confine it and the hub; it
-names no federation. The reconciler CronJob, synced by Argo CD from
-`common/notebook-operator` with the operator Deployment, binds both ClusterRoles
-in every `federation-*` namespace labelled `mip.namespace-type=federation` and
-writes the operator's watch list, within five minutes of the namespace
-appearing. On a fresh cluster the operator pod waits in
-`CreateContainerConfigError` until that first run. The same Application deploys
-the notebook API proxy with a certificate from cert-manager (present for the
-ingress); the reconciler copies the proxy CA into every federation. The hubs use
-the proxy only after the two switches described in
-[operations.md](operations.md#switching-the-hub-to-the-notebook-api-proxy).
+Notebooks:
 
-Upgrading from the version of `rbac.yaml` that listed federations: apply the
-file, wait for one reconciler run
-(`kubectl -n federation-<x> get rolebinding mip-notebook-operator mip-jupyterhub`),
-then delete what the file no longer declares, in every federation namespace:
-`kubectl -n federation-<x> delete role jupyterhub rolebinding jupyterhub`.
+- The notebook CRDs come from the `mip` release tag pinned in `deployments/shared-apps/mip-stack/mip-stack.yaml`. Change them together with the image tag in `common/notebook-operator/manifests/deployment.yaml` and `spawn-api.yaml`.
+- `rbac.yaml` holds the operator namespace and accounts, the ClusterRoles of the operator and the spawn API, and the admission policies that confine the reconciler and the spawn API. It names no federation. It also holds the Role that lets `argocd-application-controller` write the Calico policy `mip-notebook-api-access`, in `mip-notebooks-system` only.
+- The reconciler CronJob (synced from `common/notebook-operator`) binds both ClusterRoles in every `federation-*` namespace labelled `mip.namespace-type=federation`, within five minutes. On a fresh cluster the operator pod waits in `CreateContainerConfigError` until that first run.
+- The same Application deploys the spawn API, with a certificate from a private cert-manager CA; the reconciler copies that CA into every federation. The hubs hold no Kubernetes credential. Design: [notebooks-without-kubernetes-credentials.md](notebooks-without-kubernetes-credentials.md).
+- Upgrading in place from an earlier setup (hand-applied hub RBAC or the former `notebook-api-proxy` / `mip-jupyterhub` setup):
+  1. Apply the `9.3.0` notebook CRDs and `base/mip-infrastructure/notebook-operator/rbac.yaml` above. Its Role `argocd-mip-notebook-api-access` is what lets Argo CD sync the Calico policy `mip-notebook-api-access`: until the file is applied, that sync fails as forbidden. The Argo CD overlay needs no reapply.
+  2. Wait for one reconciler run (`kubectl -n federation-<x> get rolebinding mip-notebook-operator mip-notebook-spawn-api` and `configmap mip-notebooks-ca`) **and** confirm Argo CD synced the replacement Calico policy (`kubectl -n mip-notebooks-system get networkpolicies.projectcalico.org mip-notebook-api-access`) before removing any old policy.
+  3. Only then delete the obsolete non-pruned objects — in every federation namespace: `kubectl -n federation-<x> delete --ignore-not-found role/jupyterhub rolebinding/jupyterhub rolebinding/mip-jupyterhub configmap/notebook-api-proxy-ca networkpolicy/allow-jupyterhub-to-kube-api`; cluster-wide: `kubectl delete --ignore-not-found clusterrole/mip-jupyterhub`; and in `mip-notebooks-system`: `kubectl -n mip-notebooks-system delete --ignore-not-found deploy/notebook-api-proxy svc/notebook-api-proxy configmap/notebook-api-proxy certificate/notebook-api-proxy networkpolicy/notebook-api-proxy networkpolicy/mip-notebook-operator`.
 
 `submariner-rbac.yaml` also creates the `submariner-operator` and
 `submariner-k8s-broker` namespaces and the RBAC of the PostSync hook that

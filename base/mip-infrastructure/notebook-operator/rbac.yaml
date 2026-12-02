@@ -30,22 +30,6 @@ rules:
     resources: [notebooks/status]
     verbs: [get, patch, update]
 ---
-# JupyterHub (madgik/mip chart, jupyterhub.rbac.create: false): asks the operator for notebooks
-# and writes each server's token Secret. It can create Secrets but not read, update or delete
-# them. Bound by RoleBinding to the hub ServiceAccount of each federation namespace (reconciler);
-# the rules equal the chart's operator-mode Role.
-apiVersion: rbac.authorization.k8s.io/v1
-kind: ClusterRole
-metadata:
-  name: mip-jupyterhub
-rules:
-  - apiGroups: [notebooks.mip.ebrains.eu]
-    resources: [notebooks]
-    verbs: [get, list, watch, create, delete]
-  - apiGroups: ['']
-    resources: [secrets]
-    verbs: [create]
----
 # Leader election (--leader-elect) in the operator's own namespace.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -74,8 +58,57 @@ subjects:
     name: mip-notebook-operator
     namespace: mip-notebooks-system
 ---
-# Reconciler account: binds the two ClusterRoles above in the federation namespaces and keeps
-# the operator's watch list. Runs as the CronJob of the same name (common/notebook-operator).
+# Spawn API (operator image, --mode=spawn-api; common/notebook-operator/manifests/spawn-api.yaml):
+# the hubs start and stop notebooks through its HTTPS API, so they need no Kubernetes credential
+# (docs/notebooks-without-kubernetes-credentials.md). Its own account, never the controller's:
+# the controller creates pods in every federation and has no listener.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: mip-notebook-spawn-api
+  namespace: mip-notebooks-system
+---
+# Bound by RoleBinding in each federation namespace (reconciler). No pods, PVCs, Secret reads or
+# list/watch; its Secret creation is confined by mip-jupyterhub-secrets below. Same rules as
+# mip operator/testdata/spawn-api-role.yaml.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mip-notebook-spawn-api
+rules:
+  - apiGroups: [notebooks.mip.ebrains.eu]
+    resources: [notebooks]
+    verbs: [get, create, delete]
+  - apiGroups: ['']
+    resources: [secrets]
+    verbs: [create]
+---
+# Validates the hubs' tokens (audience mip-notebook-operator) with TokenReviews; cluster-scoped
+# by nature.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: mip-notebook-spawn-api-tokenreview
+rules:
+  - apiGroups: [authentication.k8s.io]
+    resources: [tokenreviews]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: mip-notebook-spawn-api-tokenreview
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: mip-notebook-spawn-api-tokenreview
+subjects:
+  - kind: ServiceAccount
+    name: mip-notebook-spawn-api
+    namespace: mip-notebooks-system
+---
+# Reconciler account: binds the per-federation ClusterRoles above in the federation namespaces
+# and keeps the operator's watch list. Runs as the CronJob of the same name (common/notebook-operator).
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -97,15 +130,15 @@ rules:
     verbs: [create, list]
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [rolebindings]
-    resourceNames: [mip-notebook-operator, mip-jupyterhub]
+    resourceNames: [mip-notebook-operator, mip-notebook-spawn-api]
     verbs: [get, update, patch, delete]
   # RBAC escalation prevention: binding a ClusterRole the account does not hold itself needs the
   # bind verb on that ClusterRole.
   - apiGroups: [rbac.authorization.k8s.io]
     resources: [clusterroles]
-    resourceNames: [mip-notebook-operator, mip-jupyterhub]
+    resourceNames: [mip-notebook-operator, mip-notebook-spawn-api]
     verbs: [bind]
-  # The proxy CA ConfigMap in every federation and the state ConfigMap in the operator namespace
+  # The CA ConfigMap in every federation and the state ConfigMap in the operator namespace
   # (create cannot be restricted by name; the admission policy below pins both). No list: a
   # cluster-wide list would return every ConfigMap of the cluster; pruning uses named gets.
   - apiGroups: ['']
@@ -113,7 +146,7 @@ rules:
     verbs: [create]
   - apiGroups: ['']
     resources: [configmaps]
-    resourceNames: [notebook-api-proxy-ca]
+    resourceNames: [mip-notebooks-ca]
     verbs: [get, update, patch, delete]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
@@ -131,7 +164,7 @@ subjects:
 ---
 # State ConfigMap of the reconciler (mip-notebook-operator-watch: the operator's watch list, read
 # by its Deployment at start, and the restart marker), the restart that makes a new list
-# effective (the Deployment recreates the pod), and the public part of the proxy certificate
+# effective (the Deployment recreates the pod), and the public part of the notebook CA
 # (CertificateRequest status; no Secret).
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
@@ -199,7 +232,7 @@ spec:
       expression: 'has(namespaceObject.metadata.labels) ? namespaceObject.metadata.labels
         : {}'
     - name: allowedRoles
-      expression: "['mip-notebook-operator', 'mip-jupyterhub']"
+      expression: "['mip-notebook-operator', 'mip-notebook-spawn-api']"
     # A federation namespace: the name prefix and the label set by federation-network-policies.
     - name: isFederationNamespace
       expression: >-
@@ -218,9 +251,8 @@ spec:
         variables.target.roleRef.name in variables.allowedRoles &&
         variables.target.metadata.name == variables.target.roleRef.name
       message: >-
-        the RoleBinding must reference ClusterRole mip-notebook-operator or mip-jupyterhub
-        and
-        carry the same name
+        the RoleBinding must reference ClusterRole mip-notebook-operator or
+        mip-notebook-spawn-api and carry the same name
     - expression: >-
         variables.isDelete ||
         (variables.subjects.size() == 1 &&
@@ -229,12 +261,13 @@ spec:
          ((variables.target.roleRef.name == 'mip-notebook-operator' &&
            variables.subjects[0].name == 'mip-notebook-operator' &&
            variables.subjects[0].namespace == 'mip-notebooks-system') ||
-          (variables.target.roleRef.name == 'mip-jupyterhub' &&
-           variables.subjects[0].name == 'jupyterhub' &&
-           variables.subjects[0].namespace == namespaceObject.metadata.name)))
+          (variables.target.roleRef.name == 'mip-notebook-spawn-api' &&
+           variables.subjects[0].name == 'mip-notebook-spawn-api' &&
+           variables.subjects[0].namespace == 'mip-notebooks-system')))
       message: >-
-        the subject must be the notebook operator account of mip-notebooks-system
-        (mip-notebook-operator) or the jupyterhub account of the same namespace (mip-jupyterhub)
+        the subject must be the account of mip-notebooks-system that the ClusterRole
+        is named
+        after (mip-notebook-operator or mip-notebook-spawn-api)
     # On DELETE this keeps the account to its own bindings; on CREATE and UPDATE it makes every
     # binding it writes visible to its own prune step (and adopts the bindings an admin created).
     - expression: >-
@@ -250,9 +283,9 @@ spec:
   policyName: mip-notebook-rbac-manager
   validationActions: [Deny]
 ---
-# What the reconciler account may write as a ConfigMap: the proxy CA copy in federation
-# namespaces (one key, ca.crt) and its own state in the operator namespace. Deletes are limited
-# to the CA copies it manages, so pruning works in namespaces that lost the label.
+# What the reconciler account may write as a ConfigMap: the CA copy in federation namespaces
+# (mip-notebooks-ca, one key, ca.crt) and its own state in the operator namespace. Deletes are
+# limited to the CA copies it manages, so pruning works in namespaces that lost the label.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -293,9 +326,9 @@ spec:
     - name: data
       expression: 'has(variables.target.data) ? variables.target.data : {}'
     # The CA copy: exactly one key, ca.crt, holding a PEM certificate.
-    - name: isProxyCA
+    - name: isCA
       expression: >-
-        variables.isFederationNamespace && variables.name == 'notebook-api-proxy-ca'
+        variables.isFederationNamespace && variables.name == 'mip-notebooks-ca'
         &&
         variables.dataKeysOnly && variables.data.size() == 1 && 'ca.crt' in variables.data
         &&
@@ -307,15 +340,17 @@ spec:
         &&
         variables.data.all(k, k in ['WATCH_NAMESPACES', 'restarted_for'])
   validations:
-    - expression: variables.isDelete || variables.isProxyCA || variables.isState
+    - expression: variables.isDelete || variables.isCA || variables.isState
       message: >-
-        mip-notebook-rbac-manager may only write ConfigMap notebook-api-proxy-ca (one
-        key, ca.crt,
+        mip-notebook-rbac-manager may only write ConfigMap mip-notebooks-ca (one key,
+        ca.crt,
         a PEM certificate) in federation namespaces or mip-notebook-operator-watch
         in
         mip-notebooks-system
-    - expression: "!variables.isDelete || variables.name == 'notebook-api-proxy-ca'"
-      message: mip-notebook-rbac-manager may only delete its copies of notebook-api-proxy-ca
+    - expression: >-
+        !variables.isDelete || variables.name == 'mip-notebooks-ca'
+      message: >-
+        mip-notebook-rbac-manager may only delete its copies of mip-notebooks-ca
     - expression: >-
         'app.kubernetes.io/managed-by' in variables.targetLabels &&
         variables.targetLabels['app.kubernetes.io/managed-by'] == 'mip-notebook-rbac-manager'
@@ -329,12 +364,13 @@ spec:
   policyName: mip-notebook-rbac-manager-configmaps
   validationActions: [Deny]
 ---
-# What the hub account may create as a Secret. RBAC cannot restrict create by name or type;
-# this pins it to the per-server token Secret the spawner writes (mip-jupyter
-# docker/hub/notebook_spawner.py: <notebook>-token, owned by the Notebook, notebook names start
-# with jupyter-). Without it the hub could create a Secret of type
-# kubernetes.io/service-account-token and have it filled with a token of any ServiceAccount of
-# the namespace, or pre-create a Secret another workload expects.
+# What the spawn API may create as a Secret. RBAC cannot restrict create by name or type; this
+# pins it to the per-server token Secret <notebook>-<uid>-token, owned by that Notebook, notebook
+# names starting with jupyter- (test copy: mip operator/testdata/token-secrets-policy.yaml). Without it
+# the spawn API could create a Secret of type kubernetes.io/service-account-token and have it
+# filled with a token of any ServiceAccount of a federation, pre-create a Secret another workload
+# expects, or write the Secret another Notebook mounts. The name dates from when the hubs wrote
+# these Secrets themselves; it is kept so that re-applying this file updates the policy in place.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:
@@ -348,27 +384,31 @@ spec:
         operations: [CREATE]
         resources: [secrets]
   matchConditions:
-    - name: caller-is-federation-hub
+    - name: caller-is-spawn-api
       expression: >-
-        request.userInfo.username.startsWith('system:serviceaccount:federation-')
-        &&
-        request.userInfo.username.endsWith(':jupyterhub')
+        request.userInfo.username ==
+        'system:serviceaccount:mip-notebooks-system:mip-notebook-spawn-api'
   variables:
     - name: owners
       expression: 'has(object.metadata.ownerReferences) ? object.metadata.ownerReferences
         : []'
   validations:
-    - expression: >-
-        has(object.metadata.name) &&
-        object.metadata.name.startsWith('jupyter-') && object.metadata.name.endsWith('-token')
-      message: jupyterhub may only create the per-server token Secrets named jupyter-*-token
     - expression: "!has(object.type) || object.type == 'Opaque'"
-      message: jupyterhub may only create Opaque Secrets
+      message: the spawn API may only create Opaque Secrets
     - expression: >-
         variables.owners.size() == 1 &&
         variables.owners[0].apiVersion.startsWith('notebooks.mip.ebrains.eu/') &&
         variables.owners[0].kind == 'Notebook'
       message: the token Secret must be owned by its Notebook
+    # The name the operator mounts for that Notebook and no other.
+    - expression: >-
+        has(object.metadata.name) && variables.owners.size() == 1 &&
+        variables.owners[0].name.startsWith('jupyter-') &&
+        object.metadata.name == variables.owners[0].name + '-' + variables.owners[0].uid
+        + '-token'
+      message: >-
+        the spawn API may only create the token Secret <notebook>-<uid>-token of the
+        jupyter-* Notebook that owns it
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
@@ -377,3 +417,51 @@ metadata:
 spec:
   policyName: mip-jupyterhub-secrets
   validationActions: [Deny]
+---
+# Argo CD application controller: write on the Calico policy mip-notebook-api-access, which lets
+# the three accounts above reach the API server (common/security/common-templates, project
+# mip-argo-project-security). A Role in this namespace, not a rule of the controller's ClusterRole
+# (argo-setup/patches): there it would let the controller change the Calico policies of every
+# namespace. Reads come from that ClusterRole.
+# The Calico API server authorises on the pseudo-resource tier.networkpolicies. A create carries
+# no name and is checked against the tier wildcard (default.*), so the controller may create
+# other default-tier policies in this namespace. Update, patch and delete are checked against the
+# name in the request, which older Calico releases prefix with the tier. The rules on
+# networkpolicies take effect when Calico serves projectcalico.org/v3 as CRDs instead.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: argocd-mip-notebook-api-access
+  namespace: mip-notebooks-system
+rules:
+  - apiGroups: [projectcalico.org]
+    resources: [tier.networkpolicies]
+    resourceNames: [default.*]
+    verbs: [create]
+  - apiGroups: [projectcalico.org]
+    resources: [tier.networkpolicies]
+    resourceNames:
+      - mip-notebook-api-access
+      - default.mip-notebook-api-access
+    verbs: [delete, patch, update]
+  - apiGroups: [projectcalico.org]
+    resources: [networkpolicies]
+    verbs: [create]
+  - apiGroups: [projectcalico.org]
+    resources: [networkpolicies]
+    resourceNames: [mip-notebook-api-access]
+    verbs: [delete, patch, update]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: argocd-mip-notebook-api-access
+  namespace: mip-notebooks-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: argocd-mip-notebook-api-access
+subjects:
+  - kind: ServiceAccount
+    name: argocd-application-controller
+    namespace: argocd-mip-team

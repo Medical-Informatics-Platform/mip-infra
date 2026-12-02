@@ -11,7 +11,14 @@ metadata:
     app.kubernetes.io/managed-by: {{ $.Release.Service }}
     mip.namespace-type: common
 spec:
-  podSelector: {}  # Apply to all pods in the namespace
+  # All pods except the spawn API (mip-notebooks-system): NetworkPolicies only add, so the
+  # namespace and Argo CD allows below would bypass its hub-only ingress rule
+  # (mip-notebook-spawn-api). Its egress is the Calico policy mip-notebook-api-access.
+  podSelector:
+    matchExpressions:
+      - key: app.kubernetes.io/name
+        operator: NotIn
+        values: [mip-notebook-spawn-api]
   policyTypes:
     - Ingress
     - Egress
@@ -178,15 +185,20 @@ spec:
 {{- end }}
 {{- if eq .Values.targetNamespace "mip-notebooks-system" }}
 ---
-# MIP notebook operator, the mip-notebook-rbac-manager CronJob and the notebook
-# API proxy (common/notebook-operator) talk to the Kubernetes API. NetworkPolicy
+# MIP notebook operator, the mip-notebook-rbac-manager CronJob and the spawn
+# API (common/notebook-operator) talk to the Kubernetes API. NetworkPolicy
 # is evaluated after the kubernetes Service DNAT, so the 443 rule above does
-# not cover it: the API server endpoints listen on 6443. With apiServer.cidrs
-# set, only those addresses are reachable on that port.
-apiVersion: networking.k8s.io/v1
+# not cover it: the API server endpoints listen on 6443. Calico resolves the
+# kubernetes Service's endpoints itself, so a control-plane change needs no
+# edit. Both the pod label and the pod's ServiceAccount must match. Ports and
+# protocol come from the Service and cannot be combined with a services rule.
+# Order 100 runs before the Kubernetes policies (order 1000). Everything
+# else these pods send is denied here, so the namespace-wide allows below
+# (same namespace, DNS) do not apply to them: they reach the API server only.
+apiVersion: projectcalico.org/v3
 kind: NetworkPolicy
 metadata:
-  name: mip-notebook-operator
+  name: mip-notebook-api-access
   namespace: {{ .Values.targetNamespace }}
   labels:
     app.kubernetes.io/name: common-network-policies
@@ -194,31 +206,25 @@ metadata:
     app.kubernetes.io/managed-by: {{ $.Release.Service }}
     mip.namespace-type: common
 spec:
-  podSelector:
-    matchExpressions:
-      - key: app.kubernetes.io/name
-        operator: In
-        values: [mip-notebook-operator, mip-notebook-rbac-manager, notebook-api-proxy]
-  policyTypes: ["Egress"]
+  order: 100
+  selector: app.kubernetes.io/name in {'mip-notebook-operator', 'mip-notebook-rbac-manager', 'mip-notebook-spawn-api'}
+  serviceAccountSelector: projectcalico.org/name in {'mip-notebook-operator', 'mip-notebook-rbac-manager', 'mip-notebook-spawn-api'}
+  types:
+    - Egress
   egress:
-  - {{- if .Values.apiServer.cidrs }}
-    to:
-      {{- range .Values.apiServer.cidrs }}
-      - ipBlock:
-          cidr: {{ . | quote }}
-      {{- end }}
-    {{- end }}
-    ports:
-    - protocol: TCP
-      port: 6443
+    - action: Allow
+      destination:
+        services:
+          name: kubernetes
+          namespace: default
+    - action: Deny
 ---
-# The notebook API proxy admits only the JupyterHub pods of federation
-# namespaces (the federation policy always lets the hubs reach it;
-# apiServer.hubDirect there closes the direct path, common/security/federation).
+# The spawn API admits only the JupyterHub pods of federation namespaces; it
+# authenticates each request itself (TokenReview, audience mip-notebook-operator).
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: notebook-api-proxy
+  name: mip-notebook-spawn-api
   namespace: {{ .Values.targetNamespace }}
   labels:
     app.kubernetes.io/name: common-network-policies
@@ -228,7 +234,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: notebook-api-proxy
+      app.kubernetes.io/name: mip-notebook-spawn-api
   policyTypes: ["Ingress"]
   ingress:
   - from:
@@ -261,4 +267,4 @@ spec:
   policyTypes:
     - Ingress
     - Egress
-{{- end }} 
+{{- end }}
