@@ -76,6 +76,26 @@ stringData:
 EOF
     echo "[ok ] $FED_NS/mip-secret"
   fi
+
+  if secret_exists "$FED_NS" exaflow-rabbitmq; then
+    echo "[skip] $FED_NS/exaflow-rabbitmq exists"
+  else
+    # Same shape as gen_secrets.sh: the broker reads username/password,
+    # Exaflow and platform-backend read url.
+    rmq_pw=$(openssl rand -hex 24)
+    kubectl -n "$FED_NS" apply -f - <<EOF
+apiVersion: v1
+kind: Secret
+metadata:
+  name: exaflow-rabbitmq
+type: Opaque
+stringData:
+  username: mip
+  password: "${rmq_pw}"
+  url: amqp://mip:${rmq_pw}@exaflow-rabbitmq:5672/%2F
+EOF
+    echo "[ok ] $FED_NS/exaflow-rabbitmq"
+  fi
 fi
 
 if [[ "$TARGET" == "all" || "$TARGET" == "datacatalog" ]]; then

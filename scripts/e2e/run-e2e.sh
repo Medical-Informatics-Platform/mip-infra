@@ -233,15 +233,14 @@ deploy_federation_apps() {
 
 check_exareme2() {
   step "Wait for federation-a-exareme2 to be Synced/Healthy"
-  # Healthy implies the controller startupProbe (/healthcheck, which itself
-  # verifies the worker landscape) and both worker exec-healthchecks pass.
+  # Healthy implies the controller readinessProbe (/healthcheck, which itself
+  # verifies the worker landscape) and the worker exec-healthchecks pass.
   wait_app federation-a-exareme2 900
 
   step "Verify exareme2 workloads"
   wait_rollouts "$FED_NS_TARGET" 120s \
     deploy/exaflow-controller-deployment \
     statefulset/exaflow-localworker \
-    statefulset/exaflow-globalworker \
     deploy/exaflow-aggregation-server-deployment
   assert_pvcs_bound "$FED_NS_TARGET"
 
@@ -260,9 +259,12 @@ check_mip_stack() {
   wait_app federation-a-mip-stack 900
 
   step "Verify mip-stack workloads"
-  # The chart defines no probes, so Argo 'Healthy' is weak here — rollout
-  # status + direct service checks below carry the signal.
-  wait_rollouts "$FED_NS_TARGET" 300s deploy/platform-backend deploy/platform-ui
+  # The chart defines no probes on platform-ui/backend, so Argo 'Healthy' is
+  # weak here — rollout status + direct service checks below carry the signal.
+  wait_rollouts "$FED_NS_TARGET" 300s \
+    deploy/platform-backend \
+    deploy/platform-ui \
+    statefulset/exaflow-rabbitmq
 
   step "Verify postgres accepts connections"
   retry 12 10 "postgres not ready" \
@@ -271,12 +273,29 @@ check_mip_stack() {
 
   step "Verify mip-stack service responses"
   ensure_probe "$FED_NS_TARGET"
+  # Exaflow connects to RabbitMQ asynchronously; retry until the consumer is
+  # connected and consuming with the exaflow-rabbitmq Secret credentials.
+  local rmq_body rmq_ok=0 attempt
+  for attempt in $(seq 1 18); do
+    if rmq_body=$(probe_curl "$FED_NS_TARGET" "http://exaflow-controller-service:5000/healthcheck/rabbitmq" 2>/dev/null) \
+       && grep -qE '"connected":[[:space:]]*true' <<<"$rmq_body" \
+       && grep -qE '"consuming":[[:space:]]*true' <<<"$rmq_body"; then
+      echo "OK: exaflow controller connected to and consuming from RabbitMQ"
+      rmq_ok=1
+      break
+    fi
+    sleep 5
+  done
+  if [[ "$rmq_ok" != "1" ]]; then
+    echo "--- /healthcheck/rabbitmq last response: ${rmq_body:-<none>}" >&2
+    fail "exaflow controller did not connect/consume from RabbitMQ"
+  fi
   assert_body "$FED_NS_TARGET" "http://platform-ui:80/" \
     '<html|<!DOCTYPE|<!doctype' "platform-ui serves the frontend"
   # Backend endpoint layout varies across versions; accept the first known
   # path that answers 2xx with content. All of them require the backend to
   # be up with its DB connection established.
-  local path body ok=0 attempt
+  local path body ok=0
   for attempt in $(seq 1 18); do
     for path in /services/algorithms /services/actuator/health /actuator/health; do
       if body=$(probe_curl "$FED_NS_TARGET" "http://platform-backend-service:8080${path}" 2>/dev/null) \
