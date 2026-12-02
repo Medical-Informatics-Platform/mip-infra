@@ -11,7 +11,7 @@ spec:
     namespace: federation-z
   sources:
     - repoURL: https://github.com/madgik/exareme2
-      targetRevision: d72983f4ee248785377b3f26f263c4aa2619fee2  # 1.1.0
+      targetRevision: a9feb9d7433eb5c11d8ab23a3bfd45c098ef8b3c  # 1.4.0
       path: kubernetes
       helm:
         valueFiles:
