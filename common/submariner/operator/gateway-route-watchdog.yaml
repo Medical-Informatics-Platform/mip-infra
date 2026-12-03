@@ -39,10 +39,10 @@ metadata:
   labels:
     app: submariner-gateway-route-watchdog
   annotations:
-    checkov.io/skip1: CKV_K8S_9=no Service selects the pod and it serves nothing, so there
-      is nothing to be ready for
-    checkov.io/skip2: CKV2_K8S_6=the pod opens no port; its only traffic is egress to the
-      API server
+    checkov.io/skip1: CKV_K8S_9=no Service selects the pod and it serves nothing,
+      so there is nothing to be ready for
+    checkov.io/skip2: CKV2_K8S_6=the pod opens no port; its only traffic is egress
+      to the API server
 spec:
   selector:
     matchLabels:
@@ -157,7 +157,7 @@ spec:
               done
           livenessProbe:
             exec:
-              command: [/bin/sh, -c, 'test -n "$(find /tmp/alive -mmin -5)"']
+              command: [/bin/sh, -c, test -n "$(find /tmp/alive -mmin -5)"]
             initialDelaySeconds: 120
             periodSeconds: 60
             timeoutSeconds: 5
