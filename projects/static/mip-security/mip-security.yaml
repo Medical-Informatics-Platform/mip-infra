@@ -43,6 +43,9 @@ spec:
     # project create Applications in the Argo CD namespace.
     - group: networking.k8s.io
       kind: NetworkPolicy
+    # Calico policy mip-notebook-api-access (notebook pods -> kubernetes Service).
+    - group: projectcalico.org
+      kind: NetworkPolicy
   # Explicitly blacklist sensitive resources
   clusterResourceBlacklist:
     - group: rbac.authorization.k8s.io

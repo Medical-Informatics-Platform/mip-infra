@@ -32,7 +32,7 @@ argo-setup/
 
 > ClusterRoleBindings are inherited from the upstream HA base, but we still patch them explicitly: kustomize's `namespace:` directive does **not** reliably rewrite `subjects[].namespace` on cluster-scoped bindings coming from a remote base, so we point them at `argocd-mip-team` via the `patch-argocd-*-clusterrolebinding.yaml` patches.
 > 
-> See [`docs/rbac-layers.md`](../docs/rbac-layers.md) for the full RBAC and privilege map across all four layers, and the open hardening TODOs.
+> See [`docs/rbac-layers.md`](../docs/rbac-layers.md) for the full RBAC and privilege map across all four layers, and the known gaps.
 
 ## Versioning strategy
 

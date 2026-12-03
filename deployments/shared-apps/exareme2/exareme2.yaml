@@ -11,7 +11,7 @@ metadata:
 spec:
   sources:
     - repoURL: https://github.com/madgik/exaflow
-      targetRevision: e8c15aaf37cc8ade5e2fa4de0bb769f7e2da4dac  # 1.2.1
+      targetRevision: a9feb9d7433eb5c11d8ab23a3bfd45c098ef8b3c  # 1.4.0
       path: kubernetes
       helm:
         valueFiles:
@@ -27,4 +27,6 @@ spec:
   syncPolicy:
     syncOptions: [CreateNamespace=true, ApplyOutOfSyncOnly=true]
     automated:
+      # No automatic prune: an object that a new chart version drops stays in the cluster
+      # until it is deleted by hand.
       selfHeal: true

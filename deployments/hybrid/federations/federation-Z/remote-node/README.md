@@ -24,7 +24,7 @@ The node opens the IPsec tunnel to the central gateway. The node has no LoadBala
 - The central controller resolves `exareme2-test-workers-service.federation-z.svc.clusterset.local` to the worker pod and connects to it on TCP 5672.
 - The worker sends results to `exaflow-aggregation-service.federation-z.svc.clusterset.local:50051`.
 
-The central cluster denies every other flow, also to the HTTP API of the controller and to the Flower server. So Flower algorithms do not run on remote workers.
+The central cluster denies every other flow, also to the HTTP API of the controller.
 
 ## Parameters
 

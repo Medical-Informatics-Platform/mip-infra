@@ -9,7 +9,7 @@ metadata:
   annotations:
     checkov.io/skip1: CKV_K8S_38=the operator manages Notebooks and pods through the
       API server
-    # NetworkPolicy mip-notebook-operator: common/security/common-templates (Helm, not seen by the scan).
+    # Calico NetworkPolicy mip-notebook-api-access: common/security/common-templates (Helm, not seen by the scan).
     checkov.io/skip2: CKV2_K8S_6=NetworkPolicy rendered by common/security/common-templates
 spec:
   replicas: 1
@@ -31,9 +31,9 @@ spec:
       containers:
         - name: manager
           # Pinned by digest: the tag is mutable and nodes pull IfNotPresent.
-          # 0.2.x mounts the notebook examples claim (EXAMPLES_CLAIM); same release as the hub and
-          # single-user images (deployments/shared-apps/mip-stack/values.yaml).
-          image: hbpmip/mip-notebook-operator:0.2.1@sha256:c5df6e9b6102f17fee4fbe6af3c330164e12abd6630f5956486b90fc6c6c543c
+          # Same image as the spawn API (spawn-api.yaml); version matches the MIP release pinned in
+          # deployments/shared-apps/mip-stack/mip-stack.yaml.
+          image: hbpmip/mip-notebook-operator:9.3.0@sha256:92542f0926aa06ab29c2c47dd74cb45feabdac173af4cd3da6424eb6c90373cb
           args: [--leader-elect, --health-probe-bind-address=:8081]
           env:
             # Federation namespaces, written by the mip-notebook-rbac-manager CronJob

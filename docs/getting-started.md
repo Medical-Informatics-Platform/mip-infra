@@ -48,18 +48,27 @@ kubectl apply -f base/mip-infrastructure/rbac/haproxy-public-rbac.yaml
 kubectl apply -f base/mip-infrastructure/rbac/submariner-rbac.yaml
 kubectl apply -f base/mip-infrastructure/rbac/submariner-remote-admission.yaml
 kubectl apply -f base/mip-infrastructure/rbac/eck-beats-rbac.yaml
-kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip-jupyter/refs/tags/0.1.1/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebooks.yaml
-kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip-jupyter/refs/tags/0.1.1/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebookprofiles.yaml
+kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.0/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebooks.yaml
+kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.0/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebookprofiles.yaml
 kubectl apply -f base/mip-infrastructure/notebook-operator/rbac.yaml
 ```
 
 Notebooks:
 
-- The notebook CRDs come from the `mip-jupyter` tag that matches the operator image tag; that repository rewrites history, so commits are not stable. Change the tag together with the image tag in `common/notebook-operator/manifests/deployment.yaml`.
-- `rbac.yaml` holds the operator namespace and accounts, the two notebook ClusterRoles, and the admission policies that confine the reconciler and the hub. It names no federation.
-- The reconciler CronJob (synced from `common/notebook-operator`) binds both ClusterRoles in every `federation-*` namespace labelled `mip.namespace-type=federation`, within five minutes. On a fresh cluster the operator pod waits in `CreateContainerConfigError` until that first run.
-- The same Application deploys the notebook API proxy; the hubs use it only after the switch in [operations.md](operations.md#switch-the-hub-to-the-notebook-api-proxy).
-- Upgrading from a `rbac.yaml` that listed federations: apply the file, wait for one reconciler run (`kubectl -n federation-<x> get rolebinding mip-notebook-operator mip-jupyterhub`), then delete the old objects in every federation: `kubectl -n federation-<x> delete role jupyterhub rolebinding jupyterhub`.
+- The two CRDs come from the `mip` release tag that
+  `deployments/shared-apps/mip-stack/mip-stack.yaml` pins. When the release changes, change
+  the CRDs together with the image tag in `common/notebook-operator/manifests/deployment.yaml`
+  and `spawn-api.yaml`.
+- `rbac.yaml` creates the namespace `mip-notebooks-system`, the accounts and ClusterRoles of
+  the operator, the spawn API and the reconciler, and the admission policies that limit the
+  reconciler and the spawn API. It names no federation. It also holds the Role that lets
+  `argocd-application-controller` write the Calico policy `mip-notebook-api-access` in
+  `mip-notebooks-system`.
+- The reconciler CronJob binds the ClusterRoles of the operator and the spawn API in every
+  namespace that is named `federation-*` and has the label `mip.namespace-type=federation`.
+  This takes at most five minutes. The operator pod waits in `CreateContainerConfigError`
+  until the first run.
+- How the parts work together: [notebooks.md](notebooks.md).
 
 Submariner:
 
@@ -107,6 +116,7 @@ Create these Secrets before their Applications sync; otherwise the pods wait in 
 | `keycloak-credentials` | `mip-common-datacatalog` and every `federation-<x>` | EBRAINS Keycloak tenant credentials |
 | `mip-secret` | `federation-<x>` | Database users and passwords of the federation |
 | `jupyterhub-crypt` | `federation-<x>` | JupyterHub `crypt-key` |
+| `exaflow-rabbitmq` | `federation-<x>` | RabbitMQ of the federation: keys `username`, `password` and `url` |
 | `codex-llm` | `mip-athena` | Optional. Key `base-url`: the Jupyter AI (Codex) inference server URL ending in `/v1`, read only by `athena-proxy`. Without it Codex is off. |
 
 `mip-secret`, one per federation, with values unique to the federation:
@@ -125,7 +135,7 @@ stringData:
   platform-backend-db.PLATFORM_DB_PASSWORD: <value>
 ```
 
-[`scripts/gen_secrets.sh`](../scripts/gen_secrets.sh) creates them for every `federation-*` namespace and for `mip-common-datacatalog`, and prints no secret. It asks for the Keycloak client credentials (and the optional Codex URL) and generates the other values (24 random characters). It skips existing Secrets; `--force` replaces them. It needs `kubectl` with the right context and the right to create Secrets:
+[`scripts/gen_secrets.sh`](../scripts/gen_secrets.sh) creates them for every `federation-*` namespace and for `mip-common-datacatalog`, and prints no secret. It asks for the Keycloak client credentials, and the optional Codex URL. It generates the other values: 24 random characters, or 48 hexadecimal characters for the RabbitMQ password, which must be safe in a URL. It skips existing Secrets. `--force` replaces them, except `exaflow-rabbitmq`: RabbitMQ keeps its first password in its volume. It needs `kubectl` with the right context and the right to create Secrets:
 
 ```bash
 ./scripts/gen_secrets.sh

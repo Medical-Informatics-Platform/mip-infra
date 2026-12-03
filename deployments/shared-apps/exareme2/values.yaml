@@ -1,11 +1,9 @@
 ---
 exaflow_images:
-  version: 1.2.1
+  version: 1.4.0
 managed_cluster: true
 log_level: INFO
-localnodes: 1
-flower:
-  enabled: false
+worker_count: 1
 storage:
   cephfs:
     storageClassName: ceph-corbo-cephfs-retain

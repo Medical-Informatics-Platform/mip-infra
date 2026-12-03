@@ -3,8 +3,11 @@
 # operator). Notebooks run user code and the shared examples, and can fetch the user's
 # platform token from the hub, so they get no internet. federation-namespace-isolation leaves
 # them out because it opens 80/443 to everywhere and a NetworkPolicy can only add access. The
-# two policies below are all a notebook can use: its own namespace (hub API, platform-backend)
-# with DNS, and the shared Jupyter AI proxy. %pip install and other downloads fail.
+# two policies below are all a notebook can use: the hub API, platform-backend's API, DNS and
+# the shared Jupyter AI proxy. %pip install and other downloads fail.
+# federation-namespace-isolation opens every other pod to the whole namespace, so only this
+# egress keeps notebooks away from Exaflow, which has no user authentication, and from the
+# backend database. Do not widen it to the namespace.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -26,14 +29,31 @@ spec:
   ingress:
     # The hub proxies each user to their notebook.
     - from:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{.Values.targetNamespace}}
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8888
   egress:
+    # JUPYTERHUB_API_URL. The labels are the hub Service's selector.
     - to:
-        - namespaceSelector:
+        - podSelector:
             matchLabels:
-              kubernetes.io/metadata.name: {{.Values.targetNamespace}}
+              app: jupyterhub
+              component: hub
+      ports:
+        - protocol: TCP
+          port: 8081
+    # PLATFORM_BACKEND_URL. Port 8080 only: the backend pod also runs its database.
+    - to:
+        - podSelector:
+            matchLabels:
+              app: platform-backend
+      ports:
+        - protocol: TCP
+          port: 8080
     - to:
         - namespaceSelector:
             matchLabels:

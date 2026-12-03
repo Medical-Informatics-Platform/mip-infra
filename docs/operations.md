@@ -50,7 +50,7 @@ Deploy a branch next to `main` without touching it.
 2. Set `namePrefix` in `kustomization.yaml` to the federation name, and adjust the values in `customizations/`.
 3. Commit and push to the branch the ApplicationSet follows. The `mip-infrastructure` ApplicationSet creates the federation's Application. The `argo-projects` ApplicationSet creates its AppProject `mip-argo-project-federation-<name>`.
 4. Create the federation's Secrets ([getting-started.md, step 6](getting-started.md#6-create-the-secrets)).
-5. Notebooks need nothing more. Within five minutes the CronJob `mip-notebook-rbac-manager` binds the notebook operator and JupyterHub in the new namespace. Check: `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-jupyterhub`.
+5. Notebooks need nothing more. Within five minutes the CronJob `mip-notebook-rbac-manager` binds the notebook operator and the spawn API in the new namespace, and adds the namespace to the watch list of the operator. Check: `kubectl -n federation-<name> get rolebinding mip-notebook-operator mip-notebook-spawn-api`.
 
 ### Hybrid federation (controller here, workers on remote nodes)
 
@@ -65,13 +65,32 @@ Deploy a branch next to `main` without touching it.
 
 See [hybrid-federations.md](hybrid-federations.md#add-a-remote-node) and the runbook `deployments/hybrid/federations/<federation>/remote-node/README.md`.
 
-## Switch the hub to the notebook API proxy
+## The notebook spawn API
 
-The proxy (`common/notebook-operator/manifests/api-proxy.yaml`) runs before any hub uses it. The hub side needs the `madgik/mip` chart value `jupyterhub.apiProxy`.
+The hubs hold no Kubernetes credential. They ask the spawn API in `mip-notebooks-system` for
+notebooks, and the notebook operator creates the pods. How it works:
+[notebooks.md](notebooks.md).
 
-1. Check the proxy: `kubectl -n mip-notebooks-system get deploy notebook-api-proxy certificate notebook-api-proxy` and `kubectl -n federation-<x> get configmap notebook-api-proxy-ca`.
-2. Set `jupyterhub.apiProxy.enabled: true` in `deployments/shared-apps/mip-stack/values.yaml`, sync, and spawn a notebook.
-3. Set `apiServer.hubDirect: false` in `common/security/federation/values.yaml`, sync, and spawn again. The hub can no longer reach the API server directly.
+To check a running setup:
+
+1. The spawn API runs and has its certificate, and the federation has the certificate
+   authority:
+
+   ```bash
+   kubectl -n mip-notebooks-system get deploy mip-notebook-spawn-api
+   kubectl -n mip-notebooks-system get certificate mip-notebook-spawn-api
+   kubectl -n federation-<x> get configmap mip-notebooks-ca
+   ```
+
+2. A notebook starts from the hub.
+3. The hub account has no rights in Kubernetes. Both commands must answer `no`:
+
+   ```bash
+   kubectl -n federation-<x> auth can-i create notebooks.notebooks.mip.ebrains.eu \
+     --as=system:serviceaccount:federation-<x>:jupyterhub
+   kubectl -n federation-<x> auth can-i create secrets \
+     --as=system:serviceaccount:federation-<x>:jupyterhub
+   ```
 
 ## Change the values of one federation
 

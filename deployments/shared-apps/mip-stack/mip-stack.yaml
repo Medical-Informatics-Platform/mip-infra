@@ -11,8 +11,9 @@ metadata:
   finalizers: [resources-finalizer.argocd.argoproj.io]
 spec:
   sources:
+    # MIP 9.3.0: the chart and the notebook operator's source and CRDs.
     - repoURL: https://github.com/Medical-Informatics-Platform/mip
-      targetRevision: b071e80c0e4671b02b5884e7f352dadc4ff2b78b  # 9.2.1
+      targetRevision: c9a8362623a775dac64f07a3e6ab1cbf53c71afb  # 9.3.0
       path: deployment/kubernetes
       helm:
         valueFiles:

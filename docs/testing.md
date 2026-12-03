@@ -39,9 +39,6 @@ helm template netpol common/security/federation --set targetNamespace=federation
 helm template netpol common/security/common-templates --set targetNamespace=mip-athena >/dev/null
 ```
 
-The e2e render job also checks the nginx configuration of the notebook API
-proxy with `nginx -t` inside the pinned image.
-
 If you changed a specific component under `common/` or `deployments/`, render
 that path too.
 
@@ -58,11 +55,19 @@ schedulable nodes), applies `argo-setup/patches`, and asserts:
 - static AppProjects apply; `default` stays deny-all
 - the repo-server NetworkPolicy actually blocks unauthorized traffic
 - the notebook RBAC reconciler binds only in labelled `federation-*`
-  namespaces, copies the proxy CA there (from a CertificateRequest status, with
-  the cert-manager CRDs installed for the test), prunes elsewhere, and the
-  admission policies reject every other RoleBinding and ConfigMap from its
-  account and every other Secret from the hub (server-side dry runs as those
-  accounts)
+  namespaces, copies the certificate authority of the spawn API there, and
+  prunes elsewhere (the certificate comes from a CertificateRequest status;
+  the test installs the cert-manager CRDs for this)
+- the admission policies reject every other RoleBinding and ConfigMap from
+  the reconciler account, and every other Secret from the spawn API account
+  (server-side dry runs as these accounts)
+- the API server refuses the hub token, which is issued for the audience
+  `mip-notebook-operator`; a TokenReview for that audience accepts it
+- the Argo CD controller can write the Calico policy `mip-notebook-api-access`
+  in `mip-notebooks-system`, and no default-tier Calico policy anywhere else.
+  Calico is not installed in the test: the test asks the same
+  SubjectAccessReviews on `tier.networkpolicies` that the Calico API server
+  asks
 
 CI runs it on PRs touching `argo-setup/**`, the static projects and the
 notebook RBAC files

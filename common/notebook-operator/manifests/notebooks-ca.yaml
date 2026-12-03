@@ -1,0 +1,39 @@
+---
+# The private CA of the notebook stack (ten years). It issues the spawn API's serving certificate
+# (spawn-api.yaml). Its public certificate reaches the hubs as ConfigMap mip-notebooks-ca, copied
+# into every federation by the reconciler from the CertificateRequest status (no Secret is read).
+# The objects keep the names they had under the notebook API proxy: renaming them would issue a
+# new CA, and this Application does not prune. The CA key is never rotated: a renewed CA
+# certificate still validates the serving certificate, and the copy in the federations only
+# changes at the CA's own renewal.
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: notebook-api-proxy-selfsigned
+  namespace: mip-notebooks-system
+spec:
+  selfSigned: {}
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: notebook-api-proxy-ca
+  namespace: mip-notebooks-system
+spec:
+  isCA: true
+  commonName: notebook-api-proxy-ca
+  secretName: notebook-api-proxy-ca
+  duration: 87600h
+  renewBefore: 8760h
+  revisionHistoryLimit: 1
+  privateKey: {algorithm: ECDSA, size: 256, rotationPolicy: Never}
+  issuerRef: {name: notebook-api-proxy-selfsigned, kind: Issuer}
+---
+apiVersion: cert-manager.io/v1
+kind: Issuer
+metadata:
+  name: notebook-api-proxy-ca
+  namespace: mip-notebooks-system
+spec:
+  ca:
+    secretName: notebook-api-proxy-ca

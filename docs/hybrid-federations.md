@@ -152,12 +152,8 @@ component:
 | Controller to the remote workers (gRPC tasks) | egress from `app=exaflow-controller` | TCP 5672 |
 | Remote workers to the aggregation server | ingress to `app=exaflow-aggregation-server` | TCP 50051 |
 
-Remote nodes reach nothing else:
-
-- The HTTP API of the controller (TCP 5000) has no authentication and starts computations. It
-  is closed, and the controller is not exported.
-- The Flower server (TCP 8080) is closed too. Flower algorithms cannot use datasets on remote
-  nodes.
+Remote nodes reach nothing else. The HTTP API of the controller (TCP 5000) has no
+authentication and starts computations. It is closed, and the controller is not exported.
 
 The rules list pod networks only. The controller connects to the pod addresses of the remote
 workers, because the worker Service is headless. Remote pods keep their own source address

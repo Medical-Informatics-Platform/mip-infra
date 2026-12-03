@@ -79,6 +79,17 @@
       datasourceTemplate: 'github-tags',
       versioningTemplate: 'semver',
     },
+    // datacatalog image tag in Application parameters — grouped with the chart SHA bump
+    // so chart and images move in the same PR (upstream chart default tag lags releases).
+    {
+      customType: 'regex',
+      description: 'images.tag in datacatalog Application parameters',
+      managerFilePatterns: ['/^common/datacatalog/datacatalog\\.yaml$/'],
+      matchStrings: ['name: images\\.tag\\n\\s+value: (?<currentValue>\\d+\\.\\d+\\.\\d+)'],
+      depNameTemplate: 'Medical-Informatics-Platform/datacatalog',
+      datasourceTemplate: 'github-tags',
+      versioningTemplate: 'semver',
+    },
     // Argo CD upstream HA manifest (kustomize remote base via raw.githubusercontent).
     // A bump PR automatically triggers the ClusterRole drift check and kind smoke test.
     {
@@ -161,6 +172,12 @@
       matchPackageNames: ['madgik/exaflow'],
       matchFileNames: ['deployments/shared-apps/**'],
       groupName: 'exareme2 baseline',
+    },
+    // datacatalog: chart SHA + images.tag parameter in one PR.
+    {
+      matchPackageNames: ['Medical-Informatics-Platform/datacatalog'],
+      matchFileNames: ['common/datacatalog/**'],
+      groupName: 'datacatalog',
     },
     // Submariner broker + operator charts and the remote-node subctl pin in one PR.
     { matchManagers: ['kustomize'], groupName: 'submariner' },
