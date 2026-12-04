@@ -117,7 +117,7 @@ Pod, Ingress, NetworkPolicy and the Gateway API kinds.
 | `mip-argo-project-federations` | `argocd-mip-team` | none | Application |
 | `mip-argo-project-<federation>`, one for each federation | the namespace of the federation, `argocd-mip-team` | Namespace | workload set, ReplicaSet, ServiceExport, NotebookProfile |
 | `mip-argo-project-security` | `federation-*`, `mip-common-*`, `mip-athena`, `mip-notebooks-system`, `argocd-mip-team` | Namespace, Calico Tier, Calico GlobalNetworkPolicy | NetworkPolicy of Kubernetes and of Calico |
-| `mip-argo-project-submariner` | `submariner-k8s-broker`, `submariner-operator` | CustomResourceDefinition, five `submariner.io` kinds | Deployment, DaemonSet, Job, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, three `submariner.io` kinds |
+| `mip-argo-project-submariner` | `submariner-operator` | CustomResourceDefinition, five `submariner.io` kinds | Deployment, DaemonSet, Service, ConfigMap, Secret, ServiceAccount, Role, RoleBinding, three `submariner.io` kinds |
 | `default` | none | none | none |
 
 Where the projects come from:
@@ -184,14 +184,14 @@ built-in `admin` account is enabled, and these policies do not limit it.
 Argo CD cannot sync RBAC. The RBAC that workloads need is in the files below. A
 cluster administrator applies them with `kubectl apply`, at installation and
 after every change of a file. The commands are in
-[getting-started.md](getting-started.md#3-apply-out-of-band-rbac).
+[getting-started.md](getting-started.md#3-apply-the-out-of-band-rbac).
 
 | File | For | Contents |
 |---|---|---|
 | [`rbac/eck-beats-rbac.yaml`](../base/mip-infrastructure/rbac/eck-beats-rbac.yaml) | Filebeat and Metricbeat in `elastic-system` | ClusterRoles `eck-filebeat` and `eck-metricbeat` with their bindings |
 | [`rbac/haproxy-public-rbac.yaml`](../base/mip-infrastructure/rbac/haproxy-public-rbac.yaml) | HAProxy ingress controller in `ingress-nginx` | ServiceAccount `haproxy-public`, a ClusterRole with its binding, a Role for leader election |
-| [`rbac/submariner-rbac.yaml`](../base/mip-infrastructure/rbac/submariner-rbac.yaml) | Submariner operator, gateway, route agent and Lighthouse | The namespaces `submariner-operator` and `submariner-k8s-broker`, ClusterRoles, and Roles in both namespaces |
-| [`rbac/submariner-remote-admission.yaml`](../base/mip-infrastructure/rbac/submariner-remote-admission.yaml) | The accounts `cluster-<id>` of remote clusters in `submariner-k8s-broker` | Role `submariner-remote-cluster` and two admission policies: a remote cluster can write only its own broker objects, and only the subnets recorded at its enrollment |
+| [`rbac/submariner-rbac.yaml`](../base/mip-infrastructure/rbac/submariner-rbac.yaml) | Submariner operator, gateway, route agent and Lighthouse; the gateway route watchdog | The namespaces `submariner-operator` and `submariner-k8s-broker`, ClusterRoles, and Roles in both namespaces. The Role of the watchdog (`gateways`: get, `pods`: deletecollection) and an admission policy: it can delete only the route agent pod on its own node |
+| [`rbac/submariner-remote-admission.yaml`](../base/mip-infrastructure/rbac/submariner-remote-admission.yaml) | The accounts `cluster-<id>` of remote clusters in `submariner-k8s-broker` | Role `submariner-remote-cluster` and four admission policies: a remote cluster can write only its own broker objects, only the subnets and the exports recorded at its enrollment, and no ServiceAccount can write an enrollment record |
 | [`notebook-operator/rbac.yaml`](../base/mip-infrastructure/notebook-operator/rbac.yaml) | Notebook operator, spawn API and RBAC reconciler in `mip-notebooks-system`; the Argo CD controller | See below. The Role of the Argo CD controller is described in Layer 1 |
 
 ### Notebooks
@@ -252,7 +252,7 @@ The design is described in
 | Check | Verifies | Runs |
 |---|---|---|
 | [`.githooks/pre-commit`](../.githooks/pre-commit) | Every project in `projects/static/` blacklists Role and RoleBinding | At commit, after `git config core.hooksPath .githooks` |
-| [`scripts/kind-argo-test.sh`](../scripts/kind-argo-test.sh) | Applies `argo-setup` on a kind cluster and tests the rights on this page: the ClusterRoles, the `default` project, the notebook reconciler and the admission policies | In CI on pull requests that touch these files. Also locally, see [testing.md](testing.md) |
+| [`scripts/kind-argo-test.sh`](../scripts/kind-argo-test.sh) | Applies `argo-setup` on a kind cluster and tests the rights on this page: the ClusterRoles, the `default` project, the notebook reconciler, the Submariner route watchdog and the admission policies | In CI on pull requests that touch these files. Also locally, see [testing.md](testing.md) |
 | [`scripts/check-upstream-argo-clusterroles.sh`](../scripts/check-upstream-argo-clusterroles.sh) | The upstream ClusterRoles of Argo CD are the same as the reviewed copy in `argo-setup/upstream-snapshot/`. Our ClusterRoles replace the upstream ones, so without this check a new upstream rule would be lost silently | In CI on pull requests that touch the ClusterRoles, and weekly |
 
 ## When you change something

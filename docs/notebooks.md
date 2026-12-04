@@ -46,7 +46,7 @@ The spawn API and the operator are the same image, `hbpmip/mip-notebook-operator
 The spawn API runs it with `--mode=spawn-api`.
 
 The parts that are applied by hand are listed in
-[getting-started.md](getting-started.md#3-apply-out-of-band-rbac).
+[getting-started.md](getting-started.md#3-apply-the-out-of-band-rbac).
 
 ## How a notebook starts
 
