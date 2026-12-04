@@ -60,7 +60,7 @@ spec:
             name: synthetic-data  # built by deploy-worker.sh: CDEsMetadata.json and the node's CSV
       containers:
         - name: worker
-          image: madgik/exaflow_worker:1.2.1@sha256:ce002cfa6d0b0b07c8fcae6d090e1061f956d2797712a832126932cc45070edb
+          image: madgik/exaflow_worker:1.4.0@sha256:a2cb79bd212485006631edc6a8e276620e4f398a275f477e9beb7481684c40c4
           securityContext:
             allowPrivilegeEscalation: false
             capabilities: {drop: [ALL]}
