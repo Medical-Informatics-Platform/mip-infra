@@ -49,7 +49,7 @@ spec:
       containers:
         - name: spawn-api
           # Same image as the controller (deployment.yaml), pinned by digest.
-          image: hbpmip/mip-notebook-operator:9.3.0@sha256:92542f0926aa06ab29c2c47dd74cb45feabdac173af4cd3da6424eb6c90373cb
+          image: hbpmip/mip-notebook-operator:9.3.1@sha256:46231dd084a32a7cc8395e7267a72c97480d7d3a266f558d0da37298b7103bd3
           args:
             - --mode=spawn-api
             - --spawn-api-bind-address=:8443
