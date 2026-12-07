@@ -167,6 +167,14 @@
     { matchDepNames: ['mip-examples'], minimumReleaseAge: null },
     // Elastic stack moves in lockstep: operator + ES/Kibana/Beats + notifier in one PR.
     { matchFileNames: ['common/monitoring/eck/values.yaml'], groupName: 'elastic-stack' },
+    // The Elastic stack stays on 8.x: minor and patch updates only. A new major needs the external
+    // ECK operator upgraded first; move by hand (common/monitoring/eck/README.md, "Stack version
+    // upgrades").
+    {
+      matchPackageNames: ['docker.elastic.co/elasticsearch/elasticsearch'],
+      matchUpdateTypes: ['major'],
+      enabled: false,
+    },
     // exareme2 baseline: chart SHA (Application yaml) + exaflow_images.version (values) in one PR.
     {
       matchPackageNames: ['madgik/exaflow'],

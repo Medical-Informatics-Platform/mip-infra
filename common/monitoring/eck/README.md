@@ -180,7 +180,7 @@ Changing Elasticsearch `storageClassName` or replacing full disks requires delet
 
 Keep Elasticsearch, Kibana, Filebeat, and Metricbeat on the same version. Do **not** jump from early 8.x straight to 9.x in one change.
 
-Supported path from this chart's current pin (`8.19.18`):
+The stack stays on `8.19.x`. Renovate proposes minor and patch updates only. Move to `9.x` by hand, in this order:
 
 1. Land and verify the stack on the latest `8.19.x` (cluster green, Argo Healthy).
 2. Upgrade the **external** ECK operator in `kube-system` (Rancher / `mip-tds-observability`) from `2.x` to `3.4.x`. This chart does not manage the operator (`operator.enabled: false`). ECK 2.x cannot manage Stack 9.
