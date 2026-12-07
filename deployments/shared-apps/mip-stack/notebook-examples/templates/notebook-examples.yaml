@@ -91,7 +91,7 @@ spec:
               env:
                 - {name: HOME, value: /tmp}
                 # The reviewed mip-examples commit to serve; Renovate moves it by PR (see the top).
-                - {name: EXAMPLES_REVISION, value: c4b1cd8110b35f20df121af622e606e6506a6313}
+                - {name: EXAMPLES_REVISION, value: 99481d255975f185a4bb349c95aeb0b3f3d16f03}
               resources:
                 requests: {cpu: 10m, memory: 32Mi}
                 limits: {cpu: 500m, memory: 256Mi}
