@@ -16,7 +16,7 @@ Optional components (disabled by default):
 - ECK operator running cluster-wide.
   > **Note regarding the ECK Operator**: This chart does **not** install the operator because doing so requires cluster-admin privileges that shouldn't be granted to this standard monitoring deployment. If your hosting provider (like Rancher) already provides it, you are good to go. Otherwise, you must install the `common/elastic-operator` chart and its privileged namespace manually or include it in your infrastructure overlays before deploying this monitoring stack.
 - Default StorageClass compatible with the sample workloads (defaults assume `ceph-corbo-rbd-hdd-retain` for Elasticsearch data and Beat state; 50Gi per ES node).
-- A ReadWriteMany storage class for the snapshot repository (default `ceph-corbo-cephfs-retain`, 500Gi; see [Retention and backups](#retention-and-backups)).
+- A ReadWriteMany storage class for the snapshot repository (default `ceph-corbo-cephfs-retain`, 500Gi), and a storage class for its copy (default `ceph-corbo-rbd-hdd-retain`, 500Gi). See [Retention and backups](#retention-and-backups).
 - Namespace prepared for Beats hostPath mounts (needed only if Beats are enabled and Pod Security Admission is enforced). Argo-managed installs via `common/monitoring/eck-stack.yaml` apply these labels automatically. For direct Helm installs, prepare the namespace manually:
 
   ```bash
@@ -185,6 +185,7 @@ Logs and metrics are kept for one year: the last 30 days in Elasticsearch, where
 | ILM policies `filebeat` and `metricbeat` | `lifecycle.rollover`, `lifecycle.onlineDays` | A new index every day or at 10 GB per primary shard. Deleted 30 days after rollover, and only after a snapshot holds it |
 | Snapshot policy `daily-snapshots` | `lifecycle.snapshots` | Every day at 01:30 UTC, indices `filebeat-*` and `metricbeat-*`. A snapshot is deleted after 365 days; at least 30 are kept |
 | Snapshot repository `mip-snapshots` | `lifecycle.repositoryVolume` | The volume `elasticsearch-snapshots`, 500Gi on `ceph-corbo-cephfs-retain` (ReadWriteMany), mounted on every Elasticsearch node at `/usr/share/elasticsearch/snapshots` |
+| Copy of the repository | `lifecycle.copy` | The volume `elasticsearch-snapshots-copy`, 500Gi on `ceph-corbo-rbd-hdd-retain`, mounted only by the CronJob `eck-snapshot-copy`. Daily at 04:30 UTC. Files older than 400 days are deleted |
 
 An index leaves Elasticsearch 30 days after rollover, but the snapshots that hold it stay for 365 days more. So every day of data can be restored for at least one year.
 
@@ -227,6 +228,34 @@ curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/<index>,<index>
 ```
 
 The restored indices need free disk space in Elasticsearch, about as much as they had when they were online.
+
+### Copy of the repository
+
+Elasticsearch can change and delete everything in its repository, and so can anyone with the `elastic` password. The copy is out of their reach: it is on its own volume, and only the CronJob `eck-snapshot-copy` mounts it. The job mounts the repository read-only and needs no network and no Kubernetes token.
+
+- The job copies the files the copy does not have, and never overwrites a file. A snapshot deleted or changed in the repository therefore stays in the copy, with the older metadata generations `index-N` that list it.
+- It skips files changed in the last 60 minutes, which Elasticsearch may still be writing, and the file `index.latest`, the only file Elasticsearch rewrites.
+- Files older than 400 days are deleted: a data file is written when its index is first snapshot, and the last snapshot that holds it expires 30 + 365 days later.
+- The log of each run shows the number of files copied and deleted, the number of snapshots in the copy and its size: `kubectl -n elastic-system logs job/<job>`.
+
+The copy is on the same Ceph cluster as Elasticsearch. It does not protect against the loss of that cluster, or against a Kubernetes administrator.
+
+To restore from the copy, copy it back into the repository volume, in its own directory, with a pod that mounts both volumes. Then register that directory as a read-only repository and restore as above:
+
+```bash
+# In the pod: copy back, as the Elasticsearch user (UID 1000)
+mkdir -p /repository/from-copy && cp -r /copy/. /repository/from-copy/
+
+# Register it
+curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
+  "https://localhost:9200/_snapshot/from-copy" -d '{
+    "type": "fs",
+    "settings": {"location": "/usr/share/elasticsearch/snapshots/from-copy", "readonly": true}
+  }'
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/snapshots/from-copy?v"
+```
+
+Elasticsearch reads the highest generation `index-N`. If snapshots were deleted in the repository, that generation no longer lists them. Delete the newer `index-N` files in `from-copy` until the generation from before the deletion is the highest, then register the repository again.
 
 Changing Elasticsearch `storageClassName` or replacing full disks requires deleting the Elasticsearch PVCs (and typically the Elasticsearch CR) so ECK can recreate volumes — volumeClaimTemplate storage class is immutable.
 

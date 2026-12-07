@@ -397,6 +397,16 @@ profile_eck() {
     bash -c "kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 -k -u 'elastic:${es_pw}' \
       '$es/_snapshot/mip-snapshots/$snapshot' | grep -q '\"state\":\"SUCCESS\"'"
   echo "OK: snapshot $snapshot of the policy daily-snapshots succeeded"
+
+  step "Verify the copy of the snapshot repository"
+  kubectl -n elastic-system create job --from=cronjob/eck-snapshot-copy e2e-snapshot-copy
+  kubectl -n elastic-system wait --for=condition=complete job/e2e-snapshot-copy --timeout=180s \
+    || { kubectl -n elastic-system logs job/e2e-snapshot-copy >&2 || true; fail "snapshot copy job did not complete"; }
+  local copy_log
+  copy_log=$(kubectl -n elastic-system logs job/e2e-snapshot-copy)
+  echo "$copy_log"
+  grep -qE '^snapshots in the copy: [1-9]' <<<"$copy_log" || fail "the copy holds no snapshot"
+  echo "OK: the copy volume holds the snapshot"
 }
 
 profile_haproxy() {

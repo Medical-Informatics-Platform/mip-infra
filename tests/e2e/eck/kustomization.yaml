@@ -73,3 +73,10 @@ patches:
             repositoryVolume:
               accessModes: [ReadWriteOnce]
               size: 1Gi
+            # The kind storage classes have no RBD alias. minAgeMinutes 0: the test copies a
+            # snapshot it has just taken.
+            copy:
+              minAgeMinutes: 0
+              volume:
+                storageClassName: ceph-corbo-cephfs-retain
+                size: 1Gi

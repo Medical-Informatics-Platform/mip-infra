@@ -1,0 +1,23 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.copy.enabled }}
+{{- $vol := .Values.lifecycle.copy.volume }}
+# Copy of the snapshot repository, mounted only by the copy CronJob (snapshot-copy-cronjob.yaml),
+# never by Elasticsearch. Never deleted by Helm or by an Argo CD prune.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $vol.claimName }}
+  namespace: {{ .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+  labels:
+    app.kubernetes.io/name: elasticsearch-snapshots-copy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+{{ toYaml $vol.accessModes | indent 4 }}
+  storageClassName: {{ $vol.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ $vol.size | quote }}
+{{- end }}

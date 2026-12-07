@@ -1,0 +1,116 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.copy.enabled }}
+{{- $cp := .Values.lifecycle.copy }}
+{{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+# Copies the snapshot repository to a volume that Elasticsearch never mounts. The repository is
+# mounted read-only. No network access and no Kubernetes token are needed.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-snapshot-copy
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
+      and uses no network
+spec:
+  schedule: {{ $cp.schedule | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        spec:
+          restartPolicy: OnFailure
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            # Write access to the copy volume.
+            fsGroup: 65534
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: copy
+              image: {{ printf "%s:%s" $cp.image.repository $cp.image.tag }}
+              imagePullPolicy: IfNotPresent
+              env:
+                - name: MIN_AGE_MINUTES
+                  value: {{ $cp.minAgeMinutes | quote }}
+                - name: KEEP_DAYS
+                  value: {{ $cp.keepDays | quote }}
+              command:
+                - /bin/sh
+                - -c
+                - |
+                  set -eu
+                  src=/repository
+                  dst=/copy
+                  cd "$src"
+                  # Complete files only: Elasticsearch may still write a file changed recently.
+                  # index.latest is the only file Elasticsearch rewrites; it is not copied.
+                  # Without it, Elasticsearch reads the highest generation index-N.
+                  if [ "$MIN_AGE_MINUTES" -gt 0 ]; then
+                    find . -type f ! -name index.latest -mmin +"$MIN_AGE_MINUTES" > /tmp/files
+                  else
+                    find . -type f ! -name index.latest > /tmp/files
+                  fi
+                  # Copy what the copy does not have, never overwrite. A changed or deleted
+                  # snapshot in the repository therefore does not reach the copy: its older
+                  # index-N generations and data files stay.
+                  copied=0
+                  while IFS= read -r f; do
+                    if [ ! -e "$dst/$f" ]; then
+                      mkdir -p "$dst/$(dirname "$f")"
+                      cp "$f" "$dst/$f.part"
+                      # Keep the time Elasticsearch wrote the file, for the cleanup below.
+                      touch -r "$f" "$dst/$f.part"
+                      mv "$dst/$f.part" "$dst/$f"
+                      copied=$((copied + 1))
+                    fi
+                  done < /tmp/files
+                  echo "copied ${copied} files"
+                  pruned=$(find "$dst" -type f -mtime +"$KEEP_DAYS" -print -delete | wc -l)
+                  find "$dst" -mindepth 1 -type d -empty -delete
+                  echo "deleted ${pruned} files older than ${KEEP_DAYS} days"
+                  echo "snapshots in the copy: $(find "$dst" -maxdepth 1 -name 'snap-*.dat' | wc -l)"
+                  du -sh "$dst"
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              {{- with $cp.resources }}
+              resources:
+{{ toYaml . | indent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: repository
+                  mountPath: /repository
+                  readOnly: true
+                - name: copy
+                  mountPath: /copy
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: repository
+              persistentVolumeClaim:
+                claimName: {{ .Values.lifecycle.repositoryVolume.claimName }}
+                readOnly: true
+            - name: copy
+              persistentVolumeClaim:
+                claimName: {{ $cp.volume.claimName }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+{{- end }}
