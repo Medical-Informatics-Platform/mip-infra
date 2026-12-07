@@ -106,7 +106,7 @@
       description: 'Annotated version/tag keys in ECK Helm values',
       managerFilePatterns: ['/^common/monitoring/eck/values\\.yaml$/'],
       matchStrings: [
-        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*(?:version|tag): (?<currentValue>\\S+)',
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*(?:version|tag): (?<currentValue>[^\\s@]+)(?:@(?<currentDigest>sha256:[a-f0-9]+))?',
       ],
     },
     // CI tool binaries: version + SHA256 checksum bumped together.

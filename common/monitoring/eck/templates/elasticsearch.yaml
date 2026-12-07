@@ -1,4 +1,41 @@
 {{- if .Values.elasticsearch.enabled }}
+{{- /*
+With lifecycle enabled, every nodeSet gets the snapshot repository: path.repo in its config, the
+repository volume, and its mount on the elasticsearch container. Added here, so the nodeSet lists
+of the values, of common/monitoring/eck-stack.yaml and of the e2e overlay need no copy of it.
+*/}}
+{{- $nodeSets := list }}
+{{- range .Values.elasticsearch.nodeSets }}
+{{- $nodeSet := deepCopy . }}
+{{- if $.Values.lifecycle.enabled }}
+{{- $lc := $.Values.lifecycle }}
+{{- $config := $nodeSet.config | default dict }}
+{{- $_ := set $config "path.repo" (list $lc.snapshots.path) }}
+{{- $_ := set $nodeSet "config" $config }}
+{{- $podTemplate := $nodeSet.podTemplate | default dict }}
+{{- $spec := $podTemplate.spec | default dict }}
+{{- $volume := dict "name" "snapshots" "persistentVolumeClaim" (dict "claimName" $lc.repositoryVolume.claimName) }}
+{{- $_ := set $spec "volumes" (append ($spec.volumes | default list) $volume) }}
+{{- $mount := dict "name" "snapshots" "mountPath" $lc.snapshots.path }}
+{{- $containers := list }}
+{{- $found := false }}
+{{- range ($spec.containers | default list) }}
+{{- $container := deepCopy . }}
+{{- if eq $container.name "elasticsearch" }}
+{{- $_ := set $container "volumeMounts" (append ($container.volumeMounts | default list) $mount) }}
+{{- $found = true }}
+{{- end }}
+{{- $containers = append $containers $container }}
+{{- end }}
+{{- if not $found }}
+{{- $containers = append $containers (dict "name" "elasticsearch" "volumeMounts" (list $mount)) }}
+{{- end }}
+{{- $_ := set $spec "containers" $containers }}
+{{- $_ := set $podTemplate "spec" $spec }}
+{{- $_ := set $nodeSet "podTemplate" $podTemplate }}
+{{- end }}
+{{- $nodeSets = append $nodeSets $nodeSet }}
+{{- end }}
 apiVersion: elasticsearch.k8s.elastic.co/v1
 kind: Elasticsearch
 metadata:
@@ -23,5 +60,5 @@ spec:
 {{ toYaml . | indent 4 }}
 {{- end }}
   nodeSets:
-{{ toYaml .Values.elasticsearch.nodeSets | indent 4 }}
+{{ toYaml $nodeSets | indent 4 }}
 {{- end }}

@@ -16,6 +16,7 @@ Optional components (disabled by default):
 - ECK operator running cluster-wide.
   > **Note regarding the ECK Operator**: This chart does **not** install the operator because doing so requires cluster-admin privileges that shouldn't be granted to this standard monitoring deployment. If your hosting provider (like Rancher) already provides it, you are good to go. Otherwise, you must install the `common/elastic-operator` chart and its privileged namespace manually or include it in your infrastructure overlays before deploying this monitoring stack.
 - Default StorageClass compatible with the sample workloads (defaults assume `ceph-corbo-rbd-hdd-retain` for Elasticsearch data and Beat state; 50Gi per ES node).
+- A ReadWriteMany storage class for the snapshot repository (default `ceph-corbo-cephfs-retain`, 500Gi; see [Retention and backups](#retention-and-backups)).
 - Namespace prepared for Beats hostPath mounts (needed only if Beats are enabled and Pod Security Admission is enforced). Argo-managed installs via `common/monitoring/eck-stack.yaml` apply these labels automatically. For direct Helm installs, prepare the namespace manually:
 
   ```bash
@@ -54,7 +55,8 @@ All knobs live in `values.yaml`. Common overrides:
 
 - `elasticsearch.*` – adjust resources, replica count, or the StorageClass. Default data volume is `50Gi` on `ceph-corbo-rbd-hdd-retain` (block storage; avoid CephFS for ES data).
 - `kibana.ingress.*` – enable ingress, set hosts/TLS, or keep using port-forward.
-- `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`, with ILM rollover at 7d/5GB and delete after 14d. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s with the same ILM policy. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi).
+- `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi). Their retention is set by `lifecycle.*`, see [Retention and backups](#retention-and-backups).
+- `lifecycle.*` – how long data stays searchable, the snapshot schedule and retention, and the snapshot repository volume.
 - `alertNotifier.*` – enable notifier mode, then change the Cron schedule, PVC behaviour, secret names/keys, or Teams/Webex delivery. Note: the notifier PVC default `storageClassName` is `ceph-corbo-cephfs`.
 
 ## Alert notifier configuration
@@ -172,7 +174,59 @@ Then browse to `https://localhost:5601` (accept the self-signed cert warning) an
 
 ## Observability notes
 
-Filebeat autodiscovers pods via hints and forwards container logs **only** for namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver metrics cluster-wide and pod metrics only for those federation namespaces (60s period). Both ship with ILM: rollover at 7 days or 5GB primary shard, delete after 14 days. They are disabled by default in `values.yaml` and enabled for staging via `observability.*` in `common/monitoring/eck-stack.yaml`.
+Filebeat autodiscovers pods via hints and forwards container logs **only** for namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver metrics cluster-wide and pod metrics only for those federation namespaces (60s period). They are disabled by default in `values.yaml` and enabled via `observability.*` in `common/monitoring/eck-stack.yaml`.
+
+## Retention and backups
+
+Logs and metrics are kept for one year: the last 30 days in Elasticsearch, where they can be searched, and all of them in daily snapshots.
+
+| Part | Setting | Value |
+| --- | --- | --- |
+| ILM policies `filebeat` and `metricbeat` | `lifecycle.rollover`, `lifecycle.onlineDays` | A new index every day or at 10 GB per primary shard. Deleted 30 days after rollover, and only after a snapshot holds it |
+| Snapshot policy `daily-snapshots` | `lifecycle.snapshots` | Every day at 01:30 UTC, indices `filebeat-*` and `metricbeat-*`. A snapshot is deleted after 365 days; at least 30 are kept |
+| Snapshot repository `mip-snapshots` | `lifecycle.repositoryVolume` | The volume `elasticsearch-snapshots`, 500Gi on `ceph-corbo-cephfs-retain` (ReadWriteMany), mounted on every Elasticsearch node at `/usr/share/elasticsearch/snapshots` |
+
+An index leaves Elasticsearch 30 days after rollover, but the snapshots that hold it stay for 365 days more. So every day of data can be restored for at least one year.
+
+The CronJob `eck-lifecycle` writes the repository and the three policies through the Elasticsearch API every 6 hours, from the values. A policy changed by hand is written back at the next run. The Beats do not write their ILM policy (`setup.ilm.overwrite: false`).
+
+The repository volume holds the only copy of older data. Helm and Argo CD never delete it (`helm.sh/resource-policy: keep`, `Prune=false,Delete=false`), and the storage class keeps the volume when the claim is deleted. When it gets full, increase `lifecycle.repositoryVolume.size`: the storage class allows expansion.
+
+Commands, through a port-forward to `elasticsearch-sample-es-http` and with the `elastic` password ([Verifying the deployment](#verifying-the-deployment)):
+
+```bash
+# Snapshots, newest last
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/snapshots/mip-snapshots?v&s=end_epoch"
+
+# State of the policies
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_slm/stats?pretty"
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/filebeat-*,metricbeat-*/_ilm/explain?only_errors=true&pretty"
+
+# Take a snapshot now
+curl -sk -u "elastic:$ES_PASS" -X POST "https://localhost:9200/_slm/policy/daily-snapshots/_execute"
+```
+
+To search old data, restore its indices from a snapshot under a new name, and delete them when done. Restored indices are not part of the ILM policy.
+
+```bash
+# Indices in one snapshot
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_snapshot/mip-snapshots/<snapshot>?pretty" | grep '"indices"' -A40
+
+# Restore the backing indices of one day as restored-<name>
+curl -sk -u "elastic:$ES_PASS" -X POST -H 'Content-Type: application/json' \
+  "https://localhost:9200/_snapshot/mip-snapshots/<snapshot>/_restore" -d '{
+    "indices": ".ds-filebeat-*-2026.03.14-*",
+    "include_global_state": false,
+    "rename_pattern": "(.+)",
+    "rename_replacement": "restored-$1"
+  }'
+
+# Delete them when done. Elasticsearch deletes indices by full name only, so list them first.
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/indices/restored-*?h=index"
+curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/<index>,<index>"
+```
+
+The restored indices need free disk space in Elasticsearch, about as much as they had when they were online.
 
 Changing Elasticsearch `storageClassName` or replacing full disks requires deleting the Elasticsearch PVCs (and typically the Elasticsearch CR) so ECK can recreate volumes — volumeClaimTemplate storage class is immutable.
 

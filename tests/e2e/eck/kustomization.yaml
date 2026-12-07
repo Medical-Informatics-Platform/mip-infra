@@ -67,3 +67,9 @@ patches:
               enabled: false
           alertNotifier:
             enabled: false
+          # One ES node, and the kind storage classes are local-path, which serves
+          # ReadWriteOnce only.
+          lifecycle:
+            repositoryVolume:
+              accessModes: [ReadWriteOnce]
+              size: 1Gi

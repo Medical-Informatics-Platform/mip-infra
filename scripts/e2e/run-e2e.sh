@@ -371,6 +371,32 @@ profile_eck() {
     '"value":[1-9]' "ES indexes and finds a written document" -k -u "elastic:${es_pw}"
   assert_body elastic-system "https://kibana-sample-kb-http:5601/api/status" \
     '"level":"available"' "Kibana /api/status reports available" -k -u "elastic:${es_pw}"
+
+  step "Verify retention: snapshot repository, snapshot policy, ILM policies"
+  # Run the lifecycle CronJob once instead of waiting for its schedule.
+  kubectl -n elastic-system create job --from=cronjob/eck-lifecycle e2e-lifecycle
+  kubectl -n elastic-system wait --for=condition=complete job/e2e-lifecycle --timeout=180s \
+    || { kubectl -n elastic-system logs job/e2e-lifecycle >&2 || true; fail "lifecycle job did not complete"; }
+  kubectl -n elastic-system logs job/e2e-lifecycle
+  local es=https://elasticsearch-sample-es-http:9200
+  assert_body elastic-system "$es/_snapshot/mip-snapshots/_verify" '"nodes"' \
+    "every ES node can write the snapshot repository" -k -u "elastic:${es_pw}" -X POST
+  assert_body elastic-system "$es/_ilm/policy/filebeat,metricbeat" \
+    '"wait_for_snapshot":\{"policy":"daily-snapshots"\}' \
+    "ILM policies delete only after a snapshot" -k -u "elastic:${es_pw}"
+  # An index that the snapshot policy selects (the Beats are off here), then one run of the policy.
+  probe_curl elastic-system -k -u "elastic:${es_pw}" \
+    -X POST -H 'Content-Type: application/json' -d '{"probe":"e2e"}' \
+    "$es/filebeat-e2e/_doc?refresh=true" >/dev/null \
+    || fail "cannot write to the index filebeat-e2e"
+  local snapshot
+  snapshot=$(probe_curl elastic-system -k -u "elastic:${es_pw}" -X POST \
+    "$es/_slm/policy/daily-snapshots/_execute" | sed -n 's/.*"snapshot_name":"\([^"]*\)".*/\1/p')
+  [[ -n "$snapshot" ]] || fail "snapshot policy daily-snapshots did not start a snapshot"
+  retry 30 5 "snapshot $snapshot did not succeed" \
+    bash -c "kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 -k -u 'elastic:${es_pw}' \
+      '$es/_snapshot/mip-snapshots/$snapshot' | grep -q '\"state\":\"SUCCESS\"'"
+  echo "OK: snapshot $snapshot of the policy daily-snapshots succeeded"
 }
 
 profile_haproxy() {

@@ -1,0 +1,24 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
+{{- $vol := .Values.lifecycle.repositoryVolume }}
+# Snapshot repository of Elasticsearch, mounted on every node (templates/elasticsearch.yaml).
+# Holds the only copy of data older than lifecycle.onlineDays: never deleted by Helm or by an
+# Argo CD prune.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $vol.claimName }}
+  namespace: {{ .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+  labels:
+    app.kubernetes.io/name: elasticsearch-snapshots
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+spec:
+  accessModes:
+{{ toYaml $vol.accessModes | indent 4 }}
+  storageClassName: {{ $vol.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ $vol.size | quote }}
+{{- end }}
