@@ -10,7 +10,7 @@ jupyterhub:
   # The chart renders no Role in operator-api mode either way.
   rbac:
     create: false
-  # mip-jupyter 0.3.0, the release that MIP 9.3.0 ships: the operator-api spawner, which also
+  # mip-jupyter 0.3.0 ships with MIP 9.3.1. Its operator-api spawner also
   # deletes the Notebook of a server stopped from inside, and JupyterHub 6.1, which upgrades the
   # 5.5 database of 0.2.1 on start after copying it to jupyterhub.sqlite.<timestamp>. Pinned by
   # digest because tags are mutable and the nodes pull IfNotPresent.

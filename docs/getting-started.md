@@ -48,8 +48,8 @@ kubectl apply -f base/mip-infrastructure/rbac/haproxy-public-rbac.yaml
 kubectl apply -f base/mip-infrastructure/rbac/submariner-rbac.yaml
 kubectl apply -f base/mip-infrastructure/rbac/submariner-remote-admission.yaml
 kubectl apply -f base/mip-infrastructure/rbac/eck-beats-rbac.yaml
-kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.0/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebooks.yaml
-kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.0/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebookprofiles.yaml
+kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.1/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebooks.yaml
+kubectl apply -f https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.1/operator/config/crd/bases/notebooks.mip.ebrains.eu_notebookprofiles.yaml
 kubectl apply -f base/mip-infrastructure/notebook-operator/rbac.yaml
 ```
 

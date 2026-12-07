@@ -193,7 +193,7 @@ step "Notebook RBAC reconciler: bindings follow labelled federation namespaces"
 # the SubjectAccessReviews on notebooks below resolve the resource.
 NB_RBAC="$REPO_ROOT/base/mip-infrastructure/notebook-operator/rbac.yaml"
 NB_SCRIPT="$REPO_ROOT/common/notebook-operator/manifests/reconcile.sh"
-NB_CRD_BASE=https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.0/operator/config/crd/bases
+NB_CRD_BASE=https://raw.githubusercontent.com/Medical-Informatics-Platform/mip/refs/tags/9.3.1/operator/config/crd/bases
 NB_MANAGER=system:serviceaccount:mip-notebooks-system:mip-notebook-rbac-manager
 NB_ARGO="system:serviceaccount:$NS:argocd-application-controller"
 NB_FED=federation-smoke             # labelled: bindings expected
