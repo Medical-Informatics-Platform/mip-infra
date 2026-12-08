@@ -339,6 +339,18 @@ profile_eck() {
 
   step "Apply eck-stack Application (CI overlay: shrunk values)"
   render_and_rewrite "$REPO_ROOT/tests/e2e/eck" "$WORKDIR/eck.yaml" 1
+  # operator.yaml above creates elastic-system without the labels of the Application's
+  # managedNamespaceMetadata. Argo CD 3.6 then hangs when its sync adds them ("waiting for
+  # healthy state of /Namespace/elastic-system", argoproj/argo-cd#31436) and does not retry the
+  # revision. In production the namespace already carries the labels. Set them here first, as
+  # the Application declares them.
+  local ns_labels
+  ns_labels=$(yq 'select(.kind == "Application" and .metadata.name == "eck-stack")
+    | .spec.syncPolicy.managedNamespaceMetadata.labels | to_entries | .[] | .key + "=" + .value' \
+    "$WORKDIR/eck.yaml")
+  [[ -n "$ns_labels" ]] || fail "no managedNamespaceMetadata labels in the eck-stack Application"
+  # shellcheck disable=SC2086  # one argument per label
+  kubectl label namespace elastic-system --overwrite $ns_labels
   kubectl apply -f "$WORKDIR/eck.yaml"
   # The kind storage classes bind a volume only when a pod uses it (WaitForFirstConsumer), and
   # only the snapshot copy job uses the copy volume, once a day. A Pending claim keeps the
