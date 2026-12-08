@@ -340,6 +340,13 @@ profile_eck() {
   step "Apply eck-stack Application (CI overlay: shrunk values)"
   render_and_rewrite "$REPO_ROOT/tests/e2e/eck" "$WORKDIR/eck.yaml" 1
   kubectl apply -f "$WORKDIR/eck.yaml"
+  # The kind storage classes bind a volume only when a pod uses it (WaitForFirstConsumer), and
+  # only the snapshot copy job uses the copy volume, once a day. A Pending claim keeps the
+  # Application Progressing, so run the job once as soon as Argo CD has created it. On the empty
+  # repository it copies nothing. The Ceph storage classes in production bind at once.
+  retry 60 5 "Argo CD did not create the CronJob eck-snapshot-copy" \
+    kubectl -n elastic-system get cronjob eck-snapshot-copy -o name
+  kubectl -n elastic-system create job --from=cronjob/eck-snapshot-copy e2e-copy-first-run
   # Argo ships built-in Lua health for Elastic CRDs, so Healthy already
   # means the ES cluster reports green — asserted explicitly below anyway.
   wait_app eck-stack 900

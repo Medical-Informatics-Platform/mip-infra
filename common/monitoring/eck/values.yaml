@@ -168,6 +168,8 @@ lifecycle:
       limits:
         cpu: 500m
         memory: 128Mi
+    # With a storage class that binds on first use (WaitForFirstConsumer), the claim stays
+    # Pending, and the Argo CD Application Progressing, until the first run of the job.
     volume:
       claimName: elasticsearch-snapshots-copy
       storageClassName: ceph-corbo-rbd-hdd-retain
