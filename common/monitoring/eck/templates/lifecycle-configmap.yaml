@@ -8,8 +8,13 @@
 {{- $hot := dict "min_age" "0ms" "actions" (dict "rollover" (dict "max_age" $lc.rollover.maxAge "max_primary_shard_size" $lc.rollover.maxPrimaryShardSize)) }}
 {{- $delete := dict "min_age" (printf "%dd" (int $lc.onlineDays)) "actions" (dict "wait_for_snapshot" (dict "policy" $lc.snapshots.policy) "delete" (dict)) }}
 {{- $ilm := dict "policy" (dict "phases" (dict "hot" $hot "delete" $delete)) }}
-# Request bodies and script of the lifecycle CronJob (lifecycle-cronjob.yaml), rendered from
-# the lifecycle values.
+{{- $config := dict
+  "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)
+  "repository" (dict "name" $lc.snapshots.repository "body" $repository)
+  "snapshotPolicy" (dict "name" $lc.snapshots.policy "body" $slm)
+  "ilmPolicies" (dict "names" $lc.ilmPolicies "body" $ilm) }}
+# Scripts of the lifecycle and snapshot copy CronJobs (files/*.py), and the settings of the
+# lifecycle CronJob, rendered from the lifecycle values.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -19,30 +24,9 @@ metadata:
     app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
-  repository.json: {{ toJson $repository | quote }}
-  slm-policy.json: {{ toJson $slm | quote }}
-  ilm-policy.json: {{ toJson $ilm | quote }}
-  apply.sh: |
-    #!/bin/sh
-    # Writes the snapshot repository, the snapshot policy and the ILM policies. Every request is
-    # a PUT of the full object, so a run repairs any drift. The password goes to curl on stdin,
-    # not on the command line.
-    set -eu
-    es="https://{{ .Values.elasticsearch.name }}-es-http.{{ $esNs }}.svc:9200"
-    password=$(cat /etc/es-user/password)
-    put() { # $1 API path, $2 body file
-      code=$(printf 'user = "elastic:%s"\n' "$password" | curl -sS -K - \
-        --cacert /etc/es-ca/ca.crt -o /tmp/response -w '%{http_code}' \
-        -X PUT -H 'Content-Type: application/json' --data-binary "@/etc/lifecycle/$2" "$es/$1")
-      if [ "$code" -ge 300 ]; then
-        echo "FAIL: PUT /$1 answered $code: $(head -c 500 /tmp/response)" >&2
-        exit 1
-      fi
-      echo "OK: PUT /$1"
-    }
-    put "_snapshot/{{ $lc.snapshots.repository }}" repository.json
-    put "_slm/policy/{{ $lc.snapshots.policy }}" slm-policy.json
-    {{- range $lc.ilmPolicies }}
-    put "_ilm/policy/{{ . }}" ilm-policy.json
-    {{- end }}
+  config.json: {{ toPrettyJson $config | quote }}
+  lifecycle.py: |
+{{ .Files.Get "files/lifecycle.py" | indent 4 }}
+  snapshot_copy.py: |
+{{ .Files.Get "files/snapshot_copy.py" | indent 4 }}
 {{- end }}

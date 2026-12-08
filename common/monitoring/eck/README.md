@@ -185,11 +185,11 @@ Logs and metrics are kept for one year: the last 30 days in Elasticsearch, where
 | ILM policies `filebeat` and `metricbeat` | `lifecycle.rollover`, `lifecycle.onlineDays` | A new index every day or at 10 GB per primary shard. Deleted 30 days after rollover, and only after a snapshot holds it |
 | Snapshot policy `daily-snapshots` | `lifecycle.snapshots` | Every day at 01:30 UTC, indices `filebeat-*` and `metricbeat-*`. A snapshot is deleted after 365 days; at least 30 are kept |
 | Snapshot repository `mip-snapshots` | `lifecycle.repositoryVolume` | The volume `elasticsearch-snapshots`, 500Gi on `ceph-corbo-cephfs-retain` (ReadWriteMany), mounted on every Elasticsearch node at `/usr/share/elasticsearch/snapshots` |
-| Copy of the repository | `lifecycle.copy` | The volume `elasticsearch-snapshots-copy`, 500Gi on `ceph-corbo-rbd-hdd-retain`, mounted only by the CronJob `eck-snapshot-copy`. Daily at 04:30 UTC. Files older than 400 days are deleted |
+| Copy of the repository | `lifecycle.copy` | The volume `elasticsearch-snapshots-copy`, 500Gi on `ceph-corbo-rbd-hdd-retain`, mounted only by the CronJob `eck-snapshot-copy`. Daily at 04:30 UTC. A file is deleted when it is older than 400 days and the repository no longer has it |
 
 An index leaves Elasticsearch 30 days after rollover, but the snapshots that hold it stay for 365 days more. So every day of data can be restored for at least one year.
 
-The CronJob `eck-lifecycle` writes the repository and the three policies through the Elasticsearch API every 6 hours, from the values. A policy changed by hand is written back at the next run. The Beats do not write their ILM policy (`setup.ilm.overwrite: false`).
+The CronJob `eck-lifecycle` (`files/lifecycle.py`) writes the repository and the three policies through the Elasticsearch API every 6 hours, from the values. A policy changed by hand is written back at the next run. The Beats do not write their ILM policy (`setup.ilm.overwrite: false`).
 
 The repository volume holds the only copy of older data. Helm and Argo CD never delete it (`helm.sh/resource-policy: keep`, `Prune=false,Delete=false`), and the storage class keeps the volume when the claim is deleted. When it gets full, increase `lifecycle.repositoryVolume.size`: the storage class allows expansion.
 
@@ -207,7 +207,7 @@ curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/filebeat-*,metricbeat-*/_
 curl -sk -u "elastic:$ES_PASS" -X POST "https://localhost:9200/_slm/policy/daily-snapshots/_execute"
 ```
 
-To search old data, restore its indices from a snapshot under a new name, and delete them when done. Restored indices are not part of the ILM policy.
+To search old data, restore its indices from a snapshot under a new name, and delete them when done. The restore drops the ILM policy of the indices (`ignore_index_settings`); otherwise ILM would delete them again after the next snapshot.
 
 ```bash
 # Indices in one snapshot
@@ -218,12 +218,14 @@ curl -sk -u "elastic:$ES_PASS" -X POST -H 'Content-Type: application/json' \
   "https://localhost:9200/_snapshot/mip-snapshots/<snapshot>/_restore" -d '{
     "indices": ".ds-filebeat-*-2026.03.14-*",
     "include_global_state": false,
+    "ignore_index_settings": ["index.lifecycle.name"],
     "rename_pattern": "(.+)",
     "rename_replacement": "restored-$1"
   }'
 
 # Delete them when done. Elasticsearch deletes indices by full name only, so list them first.
-curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/indices/restored-*?h=index"
+# Restored backing indices are hidden, hence expand_wildcards=all.
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/indices/restored-*?h=index&expand_wildcards=all"
 curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/<index>,<index>"
 ```
 
@@ -233,10 +235,13 @@ The restored indices need free disk space in Elasticsearch, about as much as the
 
 Elasticsearch can change and delete everything in its repository, and so can anyone with the `elastic` password. The copy is out of their reach: it is on its own volume, and only the CronJob `eck-snapshot-copy` mounts it. The job mounts the repository read-only and needs no network and no Kubernetes token.
 
-- The job copies the files the copy does not have, and never overwrites a file. A snapshot deleted or changed in the repository therefore stays in the copy, with the older metadata generations `index-N` that list it.
-- It skips files changed in the last 60 minutes, which Elasticsearch may still be writing, and the file `index.latest`, the only file Elasticsearch rewrites.
-- Files older than 400 days are deleted: a data file is written when its index is first snapshot, and the last snapshot that holds it expires 30 + 365 days later.
-- The log of each run shows the number of files copied and deleted, the number of snapshots in the copy and its size: `kubectl -n elastic-system logs job/<job>`.
+The script is `files/snapshot_copy.py`. Each run:
+
+1. Deletes from the copy the files that are older than 400 days and that the repository no longer has. A file the repository still has is still needed by a snapshot there. A data file is written when its index is first snapshot, and the last snapshot that holds it normally expires 30 + 365 days later. The cleanup runs first, so a full copy volume can recover.
+2. Copies the files the copy does not have, and never overwrites a file. A snapshot deleted or changed in the repository therefore stays in the copy, with the older metadata generations `index-N` that list it. Data files are copied first and the `index-N` generations last.
+3. Skips files changed in the last 60 minutes, which Elasticsearch may still be writing, and the file `index.latest`, the only file Elasticsearch rewrites. A file that Elasticsearch deletes during the run is skipped too: no snapshot needs it any more.
+
+The log of each run shows the number of files deleted and copied, the number of snapshots in the copy and its size: `kubectl -n elastic-system logs job/<job>`.
 
 The copy is on the same Ceph cluster as Elasticsearch. It does not protect against the loss of that cluster, or against a Kubernetes administrator.
 

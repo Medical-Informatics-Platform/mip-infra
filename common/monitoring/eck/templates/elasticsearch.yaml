@@ -10,7 +10,11 @@ of the values, of common/monitoring/eck-stack.yaml and of the e2e overlay need n
 {{- if $.Values.lifecycle.enabled }}
 {{- $lc := $.Values.lifecycle }}
 {{- $config := $nodeSet.config | default dict }}
-{{- $_ := set $config "path.repo" (list $lc.snapshots.path) }}
+{{- /* Keep existing entries first: Elasticsearch resolves relative locations against the first. */}}
+{{- $repoPaths := get $config "path.repo" | default list }}
+{{- if kindIs "string" $repoPaths }}{{ $repoPaths = list $repoPaths }}{{ end }}
+{{- if not (has $lc.snapshots.path $repoPaths) }}{{ $repoPaths = append $repoPaths $lc.snapshots.path }}{{ end }}
+{{- $_ := set $config "path.repo" $repoPaths }}
 {{- $_ := set $nodeSet "config" $config }}
 {{- $podTemplate := $nodeSet.podTemplate | default dict }}
 {{- $spec := $podTemplate.spec | default dict }}

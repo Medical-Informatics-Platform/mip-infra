@@ -42,49 +42,17 @@ spec:
               type: RuntimeDefault
           containers:
             - name: copy
-              image: {{ printf "%s:%s" $cp.image.repository $cp.image.tag }}
+              # The rules of the copy are at the top of files/snapshot_copy.py.
+              image: {{ printf "%s:%s" .Values.lifecycle.image.repository .Values.lifecycle.image.tag }}
               imagePullPolicy: IfNotPresent
+              command: [python, /etc/lifecycle/snapshot_copy.py]
               env:
                 - name: MIN_AGE_MINUTES
                   value: {{ $cp.minAgeMinutes | quote }}
                 - name: KEEP_DAYS
                   value: {{ $cp.keepDays | quote }}
-              command:
-                - /bin/sh
-                - -c
-                - |
-                  set -eu
-                  src=/repository
-                  dst=/copy
-                  cd "$src"
-                  # Complete files only: Elasticsearch may still write a file changed recently.
-                  # index.latest is the only file Elasticsearch rewrites; it is not copied.
-                  # Without it, Elasticsearch reads the highest generation index-N.
-                  if [ "$MIN_AGE_MINUTES" -gt 0 ]; then
-                    find . -type f ! -name index.latest -mmin +"$MIN_AGE_MINUTES" > /tmp/files
-                  else
-                    find . -type f ! -name index.latest > /tmp/files
-                  fi
-                  # Copy what the copy does not have, never overwrite. A changed or deleted
-                  # snapshot in the repository therefore does not reach the copy: its older
-                  # index-N generations and data files stay.
-                  copied=0
-                  while IFS= read -r f; do
-                    if [ ! -e "$dst/$f" ]; then
-                      mkdir -p "$dst/$(dirname "$f")"
-                      cp "$f" "$dst/$f.part"
-                      # Keep the time Elasticsearch wrote the file, for the cleanup below.
-                      touch -r "$f" "$dst/$f.part"
-                      mv "$dst/$f.part" "$dst/$f"
-                      copied=$((copied + 1))
-                    fi
-                  done < /tmp/files
-                  echo "copied ${copied} files"
-                  pruned=$(find "$dst" -type f -mtime +"$KEEP_DAYS" -print -delete | wc -l)
-                  find "$dst" -mindepth 1 -type d -empty -delete
-                  echo "deleted ${pruned} files older than ${KEEP_DAYS} days"
-                  echo "snapshots in the copy: $(find "$dst" -maxdepth 1 -name 'snap-*.dat' | wc -l)"
-                  du -sh "$dst"
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
@@ -95,6 +63,9 @@ spec:
 {{ toYaml . | indent 16 }}
               {{- end }}
               volumeMounts:
+                - name: script
+                  mountPath: /etc/lifecycle
+                  readOnly: true
                 - name: repository
                   mountPath: /repository
                   readOnly: true
@@ -103,6 +74,12 @@ spec:
                 - name: tmp
                   mountPath: /tmp
           volumes:
+            - name: script
+              configMap:
+                name: {{ .Release.Name }}-lifecycle
+                items:
+                  - key: snapshot_copy.py
+                    path: snapshot_copy.py
             - name: repository
               persistentVolumeClaim:
                 claimName: {{ .Values.lifecycle.repositoryVolume.claimName }}

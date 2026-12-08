@@ -36,7 +36,7 @@ spec:
           enableServiceLinks: false
           securityContext:
             runAsNonRoot: true
-            # The script writes only to /tmp (emptyDir), so any UID works.
+            # The script writes nothing, so any UID works.
             runAsUser: 65534
             runAsGroup: 65534
             seccompProfile:
@@ -45,7 +45,10 @@ spec:
             - name: apply
               image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
               imagePullPolicy: IfNotPresent
-              command: [/bin/sh, /etc/lifecycle/apply.sh]
+              command: [python, /etc/lifecycle/lifecycle.py]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
               securityContext:
                 allowPrivilegeEscalation: false
                 readOnlyRootFilesystem: true
