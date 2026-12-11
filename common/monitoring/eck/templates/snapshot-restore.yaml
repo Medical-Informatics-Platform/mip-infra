@@ -1,0 +1,115 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.restore.enabled }}
+{{- $lc := .Values.lifecycle }}
+{{- $rs := $lc.restore }}
+{{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+# Staging volume to restore from the copy (README, "Restore from the copy"). Every Elasticsearch
+# node mounts it (templates/elasticsearch.yaml). It holds a copy of the copy only during a
+# restore: turning lifecycle.restore off deletes it.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: {{ $rs.volume.claimName }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: elasticsearch-snapshots-restore
+    app.kubernetes.io/instance: {{ .Release.Name }}
+spec:
+  accessModes:
+{{ toYaml $rs.volume.accessModes | indent 4 }}
+  storageClassName: {{ $rs.volume.storageClassName | quote }}
+  resources:
+    requests:
+      storage: {{ $rs.volume.size | quote }}
+---
+# Copies the copy to the staging volume. Suspended: start it by hand with
+# kubectl create job --from=cronjob/{{ .Release.Name }}-snapshot-stage. The copy is mounted
+# read-only. No credential, no token, no network.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-snapshot-stage
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-snapshot-stage
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
+      and uses no network
+spec:
+  suspend: true
+  schedule: 0 0 1 1 *
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: {{ mul (int $lc.copy.deadlineHours) 3600 }}
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ .Release.Name }}-snapshot-stage
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+            fsGroupChangePolicy: OnRootMismatch
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: stage
+              image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
+              imagePullPolicy: IfNotPresent
+              command: [python, /etc/lifecycle/snapshot_copy.py, stage]
+              env:
+                - name: REPOSITORY
+                  value: {{ $lc.snapshots.repository | quote }}
+                # Set to an index-N number to restore the snapshots that generation lists.
+                - name: MAX_GENERATION
+                  value: ''
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              {{- with $lc.copy.resources }}
+              resources:
+{{ toYaml . | indent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: script
+                  mountPath: /etc/lifecycle
+                  readOnly: true
+                - name: copy
+                  mountPath: /copy
+                  readOnly: true
+                - name: restore
+                  mountPath: /restore
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: script
+              configMap:
+                name: {{ .Release.Name }}-lifecycle
+                items:
+                  - key: snapshot_copy.py
+                    path: snapshot_copy.py
+            - name: copy
+              persistentVolumeClaim:
+                claimName: {{ $lc.copy.volume.claimName }}
+                readOnly: true
+            - name: restore
+              persistentVolumeClaim:
+                claimName: {{ $rs.volume.claimName }}
+            - name: tmp
+              emptyDir:
+                sizeLimit: 64Mi
+{{- end }}

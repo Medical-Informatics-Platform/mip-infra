@@ -1,20 +1,42 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
 {{- $lc := .Values.lifecycle }}
 {{- $esNs := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
-{{- $repository := dict "type" "fs" "settings" (dict "location" $lc.snapshots.path "compress" true) }}
+{{- $repository := dict "type" "fs" "settings" (dict "location" (printf "%s/%s" $lc.snapshots.path $lc.snapshots.repository) "compress" true) }}
 {{- $slmConfig := dict "indices" $lc.snapshots.indices "include_global_state" false "ignore_unavailable" true }}
 {{- $slmRetention := dict "expire_after" $lc.snapshots.retention.expireAfter "min_count" $lc.snapshots.retention.minCount "max_count" $lc.snapshots.retention.maxCount }}
 {{- $slm := dict "schedule" $lc.snapshots.schedule "name" (printf "<%s-{now/d}>" $lc.snapshots.policy) "repository" $lc.snapshots.repository "config" $slmConfig "retention" $slmRetention }}
 {{- $hot := dict "min_age" "0ms" "actions" (dict "rollover" (dict "max_age" $lc.rollover.maxAge "max_primary_shard_size" $lc.rollover.maxPrimaryShardSize)) }}
 {{- $delete := dict "min_age" (printf "%dd" (int $lc.onlineDays)) "actions" (dict "wait_for_snapshot" (dict "policy" $lc.snapshots.policy) "delete" (dict)) }}
 {{- $ilm := dict "policy" (dict "phases" (dict "hot" $hot "delete" $delete)) }}
+{{- $health := dict "indices" $lc.snapshots.indices "maxSnapshotAgeHours" $lc.health.maxSnapshotAgeHours "maxWaitForSnapshotHours" $lc.health.maxWaitForSnapshotHours "maxDiskPercent" $lc.health.maxDiskPercent "indicators" $lc.health.indicators }}
+{{- $notify := dict }}
+{{- if and .Values.alertNotifier.enabled $lc.health.notify }}
+{{- $teams := .Values.alertNotifier.teams | default dict }}
+{{- $webex := .Values.alertNotifier.webex | default dict }}
+{{- $notify = dict "teams" ($teams.enabled | default false) "webex" ($webex.enabled | default false) "webexPersonEmail" ($webex.personEmail | default "") }}
+{{- end }}
+{{- $cp := $lc.copy }}
+{{- $copy := dict
+  "mode" $cp.mode
+  "volumeSnapshotClassName" $cp.volumeSnapshotClassName
+  "snapshotTimeoutMinutes" $cp.snapshotTimeoutMinutes
+  "readOnlyTimeoutMinutes" $cp.readOnlyTimeoutMinutes
+  "leaseMinutes" (add (mul (int $cp.deadlineHours) 60) 10)
+  "claimName" $lc.repositoryVolume.claimName
+  "labels" (dict "app.kubernetes.io/name" (printf "%s-snapshot-copy" .Release.Name) "app.kubernetes.io/component" "repository-view") }}
 {{- $config := dict
   "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)
+  "user" $lc.user.name
+  "source" (printf "%s-lifecycle in %s" .Release.Name $esNs)
+  "leaseSetting" "eck_copy_lease_until"
   "repository" (dict "name" $lc.snapshots.repository "body" $repository)
   "snapshotPolicy" (dict "name" $lc.snapshots.policy "body" $slm)
-  "ilmPolicies" (dict "names" $lc.ilmPolicies "body" $ilm) }}
-# Scripts of the lifecycle and snapshot copy CronJobs (files/*.py), and the settings of the
-# lifecycle CronJob, rendered from the lifecycle values.
+  "ilmPolicies" (dict "names" $lc.ilmPolicies "body" $ilm)
+  "health" $health
+  "notify" $notify
+  "copy" $copy }}
+# Scripts of the lifecycle, snapshot copy and stage CronJobs (files/*.py), and their settings,
+# rendered from the lifecycle values.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -25,8 +47,8 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
   config.json: {{ toPrettyJson $config | quote }}
-  lifecycle.py: |
-{{ .Files.Get "files/lifecycle.py" | indent 4 }}
-  snapshot_copy.py: |
-{{ .Files.Get "files/snapshot_copy.py" | indent 4 }}
+{{- range $file := list "es_client.py" "lifecycle.py" "snapshot_view.py" "snapshot_copy.py" }}
+  {{ $file }}: |
+{{ $.Files.Get (printf "files/%s" $file) | indent 4 }}
+{{- end }}
 {{- end }}

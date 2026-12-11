@@ -1,8 +1,15 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.copy.enabled }}
-{{- $cp := .Values.lifecycle.copy }}
+{{- $lc := .Values.lifecycle }}
+{{- $cp := $lc.copy }}
 {{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
-# Copies the snapshot repository to a volume that Elasticsearch never mounts. The repository is
-# mounted read-only. No network access and no Kubernetes token are needed.
+{{- $hardened := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
+# Copies the snapshot repository to a volume that Elasticsearch never mounts.
+# - The sidecar `view` (files/snapshot_view.py) opens a view of the repository that does not
+#   change during the copy, and releases it when the copy has ended. It has the Elasticsearch
+#   credentials of the lifecycle user and a Kubernetes token, and does not mount the copy.
+# - The container `copy` (files/snapshot_copy.py) copies from that view. It has no credential,
+#   no token and uses no network.
+# The sidecar is a native sidecar (init container with restartPolicy Always, Kubernetes 1.29+).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -12,8 +19,8 @@ metadata:
     app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
     app.kubernetes.io/instance: {{ .Release.Name }}
   annotations:
-    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
-      and uses no network
+    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port,
+      and only the sidecar calls Elasticsearch and the Kubernetes API
 spec:
   schedule: {{ $cp.schedule | quote }}
   concurrencyPolicy: Forbid
@@ -22,15 +29,22 @@ spec:
   jobTemplate:
     spec:
       backoffLimit: 2
+      # A stuck run would block every later one (Forbid). The sidecar gets SIGTERM and releases
+      # the view; the next run continues the copy.
+      activeDeadlineSeconds: {{ mul (int $cp.deadlineHours) 3600 }}
       template:
         metadata:
           labels:
             app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
             app.kubernetes.io/instance: {{ .Release.Name }}
         spec:
-          restartPolicy: OnFailure
+          # A new pod for each attempt, so the view is opened again.
+          restartPolicy: Never
+          serviceAccountName: {{ .Release.Name }}-snapshot-copy
+          # The token is mounted in the sidecar only (volume kube-api).
           automountServiceAccountToken: false
           enableServiceLinks: false
+          terminationGracePeriodSeconds: 120
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
@@ -40,30 +54,67 @@ spec:
             fsGroupChangePolicy: OnRootMismatch
             seccompProfile:
               type: RuntimeDefault
+          initContainers:
+            - name: view
+              restartPolicy: Always
+              image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
+              imagePullPolicy: IfNotPresent
+              command: [python, /etc/lifecycle/snapshot_view.py]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
+              # The copy container starts when the view is open, or has failed to open.
+              startupProbe:
+                exec:
+                  command: [test, -s, /run/copy/view.json]
+                periodSeconds: 10
+                failureThreshold: {{ mul (add (int $cp.readOnlyTimeoutMinutes) (int $cp.snapshotTimeoutMinutes) 5) 6 }}
+              securityContext:
+{{ toYaml $hardened | indent 16 }}
+              {{- with $lc.resources }}
+              resources:
+{{ toYaml . | indent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: lifecycle
+                  mountPath: /etc/lifecycle
+                  readOnly: true
+                - name: es-user
+                  mountPath: /etc/es-user
+                  readOnly: true
+                - name: es-ca
+                  mountPath: /etc/es-ca
+                  readOnly: true
+                - name: kube-api
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+                - name: repository
+                  mountPath: /repository
+                  readOnly: true
+                - name: run
+                  mountPath: /run/copy
+                - name: view-tmp
+                  mountPath: /tmp
           containers:
             - name: copy
-              # The rules of the copy are at the top of files/snapshot_copy.py.
-              image: {{ printf "%s:%s" .Values.lifecycle.image.repository .Values.lifecycle.image.tag }}
+              image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
               imagePullPolicy: IfNotPresent
-              command: [python, /etc/lifecycle/snapshot_copy.py]
+              command: [python, /etc/lifecycle/snapshot_copy.py, copy]
               env:
-                - name: MIN_AGE_MINUTES
-                  value: {{ $cp.minAgeMinutes | quote }}
+                - name: REPOSITORY
+                  value: {{ $lc.snapshots.repository | quote }}
                 - name: KEEP_DAYS
                   value: {{ $cp.keepDays | quote }}
                 - name: PYTHONDONTWRITEBYTECODE
                   value: '1'
               securityContext:
-                allowPrivilegeEscalation: false
-                readOnlyRootFilesystem: true
-                capabilities:
-                  drop: [ALL]
+{{ toYaml $hardened | indent 16 }}
               {{- with $cp.resources }}
               resources:
 {{ toYaml . | indent 16 }}
               {{- end }}
               volumeMounts:
-                - name: script
+                - name: copy-script
                   mountPath: /etc/lifecycle
                   readOnly: true
                 - name: repository
@@ -71,23 +122,86 @@ spec:
                   readOnly: true
                 - name: copy
                   mountPath: /copy
-                - name: tmp
+                - name: run
+                  mountPath: /run/copy
+                  readOnly: true
+                - name: copy-tmp
                   mountPath: /tmp
           volumes:
-            - name: script
+            - name: lifecycle
+              configMap:
+                name: {{ .Release.Name }}-lifecycle
+                items:
+                  - key: config.json
+                    path: config.json
+                  - key: es_client.py
+                    path: es_client.py
+                  - key: snapshot_view.py
+                    path: snapshot_view.py
+            - name: copy-script
               configMap:
                 name: {{ .Release.Name }}-lifecycle
                 items:
                   - key: snapshot_copy.py
                     path: snapshot_copy.py
+            - name: es-user
+              secret:
+                secretName: {{ .Release.Name }}-lifecycle-user
+                defaultMode: 0444
+                items:
+                  - key: password
+                    path: password
+            - name: es-ca
+              secret:
+                secretName: {{ .Values.elasticsearch.name }}-es-http-certs-public
+                items:
+                  - key: ca.crt
+                    path: ca.crt
+            # The ServiceAccount token, as Kubernetes mounts it by default, for the sidecar only.
+            - name: kube-api
+              projected:
+                defaultMode: 0444
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 3600
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            fieldPath: metadata.namespace
             - name: repository
               persistentVolumeClaim:
-                claimName: {{ .Values.lifecycle.repositoryVolume.claimName }}
+                claimName: {{ $lc.repositoryVolume.claimName }}
                 readOnly: true
             - name: copy
               persistentVolumeClaim:
                 claimName: {{ $cp.volume.claimName }}
-            - name: tmp
+            - name: run
+              emptyDir:
+                sizeLimit: 1Mi
+            - name: view-tmp
+              emptyDir:
+                sizeLimit: 16Mi
+            - name: copy-tmp
               emptyDir:
                 sizeLimit: 64Mi
+---
+# Identity of the copy job in the Kubernetes API. Its Role, to create and delete
+# VolumeSnapshots in this namespace, is applied by hand:
+# base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml. Without it, mode auto uses readonly.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-snapshot-copy
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
+    app.kubernetes.io/instance: {{ .Release.Name }}
+automountServiceAccountToken: false
 {{- end }}

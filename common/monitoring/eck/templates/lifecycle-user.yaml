@@ -1,0 +1,46 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
+{{- $lc := .Values.lifecycle }}
+{{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+{{- $userSecret := printf "%s-lifecycle-user" .Release.Name }}
+{{- $existing := lookup "v1" "Secret" $ns $userSecret }}
+{{- $password := randAlphaNum 40 | b64enc }}
+{{- if and $existing $existing.data }}
+{{- $password = $existing.data.password | default $password }}
+{{- end }}
+{{- /* The role can write the repository and the policies, take snapshots, and read the health
+of the cluster and the ILM state of the Beats indices. It cannot delete a repository or a
+snapshot, or read documents. SLM takes the scheduled snapshots with the privileges of the user
+that wrote the policy, hence create_snapshot; it deletes expired snapshots itself. */}}
+{{- $role := dict
+  "cluster" (list "manage_ilm" "manage_slm" "create_snapshot" "monitor" "cluster:admin/repository/get" "cluster:admin/repository/put")
+  "indices" (list (dict "names" $lc.snapshots.indices "privileges" (list "view_index_metadata"))) }}
+# File-realm user of the lifecycle and copy jobs (spec.auth in templates/elasticsearch.yaml).
+# The password is generated at the first install. Helm keeps it with lookup. Argo CD cannot
+# look it up: it keeps it with ignoreDifferences and RespectIgnoreDifferences in
+# common/monitoring/eck-stack.yaml.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $userSecret }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: kubernetes.io/basic-auth
+data:
+  username: {{ $lc.user.name | b64enc }}
+  password: {{ $password }}
+  roles: {{ $lc.user.name | b64enc }}
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-lifecycle-roles
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+data:
+  roles.yml: {{ dict $lc.user.name $role | toYaml | b64enc }}
+{{- end }}

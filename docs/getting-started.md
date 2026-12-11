@@ -76,6 +76,17 @@ Submariner:
 - `submariner-remote-admission.yaml` holds the Role and the admission policies of the remote nodes' broker accounts ([hybrid-federations.md](hybrid-federations.md)).
 - Create the IPsec PSK before the first sync of `submariner-operator` ([common/submariner/README.md](../common/submariner/README.md), Install, step 2).
 
+ECK:
+
+- `eck-snapshot-copy-rbac.yaml` lets the snapshot copy job take a VolumeSnapshot of the
+  snapshot repository volume. It is optional and needs the namespace `elastic-system`: apply it
+  after the first sync of `eck-stack`. Without it, the repository is read-only during the copy
+  ([common/monitoring/eck/README.md](../common/monitoring/eck/README.md#copy-of-the-repository)).
+
+  ```bash
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+  ```
+
 ## 4. Bootstrap the AppProjects
 
 Nothing else syncs until the project `mip-argo-project-infrastructure` exists:

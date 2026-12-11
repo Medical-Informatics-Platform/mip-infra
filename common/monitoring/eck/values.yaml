@@ -100,14 +100,15 @@ elasticsearch:
 # Retention of the Beats data: the last `onlineDays` stay searchable in Elasticsearch, and daily
 # snapshots keep every index for `snapshots.retention.expireAfter` after that. A CronJob writes
 # the snapshot repository, the snapshot policy and the ILM policies of the Beats through the
-# Elasticsearch API (templates/lifecycle-*.yaml). Every nodeSet gets `path.repo` and the
-# repository volume (templates/elasticsearch.yaml).
+# Elasticsearch API, and checks that backups work (templates/lifecycle-*.yaml,
+# files/lifecycle.py). Every nodeSet gets `path.repo` and the repository volume
+# (templates/elasticsearch.yaml).
 lifecycle:
   enabled: true
-  # Every 6 hours, so a changed or deleted policy is written again.
+  # Every 6 hours, so a changed or deleted policy is written again and a problem is seen soon.
   schedule: 17 */6 * * *
-  # Image of the lifecycle and copy CronJobs. Their scripts are files/*.py and use the standard
-  # library only.
+  # Image of the lifecycle, copy and stage CronJobs. Their scripts are files/*.py and use the
+  # standard library only.
   image:
     repository: python
     # renovate: datasource=docker depName=python
@@ -119,6 +120,12 @@ lifecycle:
     limits:
       cpu: 100m
       memory: 128Mi
+  # Elasticsearch user of the lifecycle and copy jobs, in place of the elastic superuser: a
+  # file-realm user with a role that can write the repository and the policies, but cannot
+  # delete a snapshot or read data (templates/lifecycle-user.yaml). The password is generated
+  # once; Argo CD keeps it (ignoreDifferences in common/monitoring/eck-stack.yaml).
+  user:
+    name: eck-lifecycle
   # ILM policies named like the Beats, which use them for their data streams.
   ilmPolicies: [filebeat, metricbeat]
   rollover:
@@ -128,6 +135,7 @@ lifecycle:
   # snapshot of the policy below holds it (ILM action wait_for_snapshot).
   onlineDays: 30
   snapshots:
+    # The repository is the subdirectory of this name on the repository volume.
     repository: mip-snapshots
     # Mount path of the repository volume on every Elasticsearch node (path.repo).
     path: /usr/share/elasticsearch/snapshots
@@ -139,6 +147,20 @@ lifecycle:
       expireAfter: 365d
       minCount: 30
       maxCount: 500
+  # The lifecycle job fails, and Argo CD shows its CronJob as Degraded, when one of these checks
+  # fails. With alertNotifier.enabled and notify, it also sends the problems to the Teams and
+  # Webex targets of the alert notifier.
+  health:
+    # Hours since the last successful snapshot.
+    maxSnapshotAgeHours: 36
+    # Hours an index may wait for a snapshot before ILM deletes it.
+    maxWaitForSnapshotHours: 48
+    # Disk use of any Elasticsearch node. The disk watermarks of Elasticsearch are 85, 90 and
+    # 95%: this warns before them.
+    maxDiskPercent: 80
+    # Indicators of the Elasticsearch health report that must be green.
+    indicators: [disk, ilm, slm, repository_integrity]
+    notify: true
   # One ReadWriteMany volume, mounted on all Elasticsearch nodes. Retain: the snapshots stay when
   # the claim is deleted. Grow it with the storage class (allowVolumeExpansion).
   repositoryVolume:
@@ -147,16 +169,28 @@ lifecycle:
     accessModes: [ReadWriteMany]
     size: 500Gi
   # Copy of the repository on a volume that only the copy CronJob mounts, never Elasticsearch
-  # (templates/snapshot-copy-*.yaml, files/snapshot_copy.py). Elasticsearch, ECK and the elastic
-  # user cannot change or delete it. The job reads the repository read-only, copies the files it
-  # does not have yet, and never overwrites one. Deleted or changed snapshots in the repository
-  # therefore stay in the copy.
+  # (templates/snapshot-copy-*.yaml, files/snapshot_*.py). Elasticsearch, ECK and the elastic
+  # user cannot change or delete it. The job copies the files it does not have yet and never
+  # overwrites one. Deleted or changed snapshots in the repository therefore stay in the copy.
   copy:
     enabled: true
     # Daily, after the snapshot of 01:30 UTC.
     schedule: 30 4 * * *
-    # Files changed in the last minutes may still be written by Elasticsearch: copy them later.
-    minAgeMinutes: 60
+    # The copy reads a view of the repository that does not change during the copy
+    # (files/snapshot_view.py):
+    # - snapshot: a CephFS VolumeSnapshot of the repository volume. Needs a VolumeSnapshotClass
+    #   for CephFS and base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml.
+    # - readonly: the repository is read-only during the copy; snapshots started then fail.
+    # - auto: snapshot when the cluster can take one, otherwise readonly.
+    mode: auto
+    # Empty: the default VolumeSnapshotClass of the CephFS driver.
+    volumeSnapshotClassName: ''
+    snapshotTimeoutMinutes: 10
+    # In readonly mode, how long to wait for a running snapshot or deletion to end.
+    readOnlyTimeoutMinutes: 60
+    # The job is stopped after this time, and the repository is writable again. The next run
+    # continues the copy. The first copy is the longest.
+    deadlineHours: 12
     # A file is deleted from the copy when it is older than this and the repository no longer
     # has it. A data file is written when its index is first snapshot, and the last snapshot
     # that holds it normally expires 30 + 365 days later.
@@ -174,6 +208,18 @@ lifecycle:
       claimName: elasticsearch-snapshots-copy
       storageClassName: ceph-corbo-rbd-hdd-retain
       accessModes: [ReadWriteOnce]
+      size: 500Gi
+  # Staging volume to restore from the copy (README, "Restore from the copy"). Turning it on adds
+  # the volume to every Elasticsearch node, which restarts them one by one; turn it off after
+  # the restore. The CronJob <release>-snapshot-stage, suspended, copies the copy to it.
+  restore:
+    enabled: false
+    path: /usr/share/elasticsearch/snapshots-restore
+    volume:
+      claimName: elasticsearch-snapshots-restore
+      storageClassName: ceph-corbo-cephfs
+      accessModes: [ReadWriteMany]
+      # As large as the copy.
       size: 500Gi
 kibana:
   enabled: true

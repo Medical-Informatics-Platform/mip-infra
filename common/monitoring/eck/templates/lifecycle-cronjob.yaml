@@ -1,10 +1,13 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
 {{- $lc := .Values.lifecycle }}
 {{- $esNs := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
-# Writes the snapshot repository, the snapshot policy and the ILM policies of the Beats
-# (lifecycle-configmap.yaml). It talks only to Elasticsearch, so it gets no Kubernetes token.
-# It uses the elastic user, as the alert notifier does: both live in the namespace that holds
-# that Secret. The password is mounted as a file.
+{{- $notify := and .Values.alertNotifier.enabled $lc.health.notify }}
+{{- $webex := .Values.alertNotifier.webex | default dict }}
+# Writes the snapshot repository, the snapshot policy and the ILM policies of the Beats, and
+# checks that backups work (files/lifecycle.py). It gets no Kubernetes token. It uses the
+# file-realm user of templates/lifecycle-user.yaml; the password is mounted as a file. With the
+# alert notifier enabled, it also mounts the Teams and Webex keys of its Secret, not the
+# Elasticsearch password there.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -15,7 +18,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
   annotations:
     checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
-      and only calls the Elasticsearch HTTP service
+      and only calls the Elasticsearch HTTP service, and Teams or Webex when configured
 spec:
   schedule: {{ $lc.schedule | quote }}
   concurrencyPolicy: Forbid
@@ -23,15 +26,17 @@ spec:
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      backoffLimit: 3
-      activeDeadlineSeconds: 300
+      # One attempt per run: the script retries a temporary error itself, and every failed
+      # attempt would send the problems again.
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
       template:
         metadata:
           labels:
             app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
             app.kubernetes.io/instance: {{ .Release.Name }}
         spec:
-          restartPolicy: OnFailure
+          restartPolicy: Never
           automountServiceAccountToken: false
           enableServiceLinks: false
           securityContext:
@@ -70,16 +75,21 @@ spec:
                   readOnly: true
                 - name: tmp
                   mountPath: /tmp
+                {{- if $notify }}
+                - name: notify
+                  mountPath: /etc/notify
+                  readOnly: true
+                {{- end }}
           volumes:
             - name: lifecycle
               configMap:
                 name: {{ .Release.Name }}-lifecycle
             - name: es-user
               secret:
-                secretName: {{ .Values.elasticsearch.name }}-es-elastic-user
+                secretName: {{ .Release.Name }}-lifecycle-user
                 defaultMode: 0444
                 items:
-                  - key: elastic
+                  - key: password
                     path: password
             - name: es-ca
               secret:
@@ -90,4 +100,21 @@ spec:
             - name: tmp
               emptyDir:
                 sizeLimit: 1Mi
+            {{- if $notify }}
+            - name: notify
+              secret:
+                secretName: {{ include "eck-stack.alertNotifier.secretName" . }}
+                defaultMode: 0444
+                # A key that the Secret does not have is left out.
+                optional: true
+                items:
+                  - key: teams-webhook
+                    path: teams-webhook
+                  - key: {{ $webex.tokenKey | default "webexBotToken" }}
+                    path: webex-token
+                  {{- if $webex.roomIdKey }}
+                  - key: {{ $webex.roomIdKey }}
+                    path: webex-room
+                  {{- end }}
+            {{- end }}
 {{- end }}

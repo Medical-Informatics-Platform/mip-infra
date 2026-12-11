@@ -351,11 +351,15 @@ profile_eck() {
   [[ -n "$ns_labels" ]] || fail "no managedNamespaceMetadata labels in the eck-stack Application"
   # shellcheck disable=SC2086  # one argument per label
   kubectl label namespace elastic-system --overwrite $ns_labels
+  # The Role of the snapshot copy job, applied by hand in production too. kind has no
+  # VolumeSnapshot API, so the job falls back to making the repository read-only.
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml"
   kubectl apply -f "$WORKDIR/eck.yaml"
   # The kind storage classes bind a volume only when a pod uses it (WaitForFirstConsumer), and
   # only the snapshot copy job uses the copy volume, once a day. A Pending claim keeps the
-  # Application Progressing, so run the job once as soon as Argo CD has created it. On the empty
-  # repository it copies nothing. The Ceph storage classes in production bind at once.
+  # Application Progressing, so run the job once as soon as Argo CD has created it. It fails,
+  # as Elasticsearch is not up yet, but binds the volume. The Ceph storage classes in production
+  # bind at once.
   retry 60 5 "Argo CD did not create the CronJob eck-snapshot-copy" \
     kubectl -n elastic-system get cronjob eck-snapshot-copy -o name
   kubectl -n elastic-system create job --from=cronjob/eck-snapshot-copy e2e-copy-first-run
@@ -392,40 +396,102 @@ profile_eck() {
     '"level":"available"' "Kibana /api/status reports available" -k -u "elastic:${es_pw}"
 
   step "Verify retention: snapshot repository, snapshot policy, ILM policies"
-  # Run the lifecycle CronJob once instead of waiting for its schedule.
-  kubectl -n elastic-system create job --from=cronjob/eck-lifecycle e2e-lifecycle
-  kubectl -n elastic-system wait --for=condition=complete job/e2e-lifecycle --timeout=180s \
-    || { kubectl -n elastic-system logs job/e2e-lifecycle >&2 || true; fail "lifecycle job did not complete"; }
-  kubectl -n elastic-system logs job/e2e-lifecycle
-  local es=https://elasticsearch-sample-es-http:9200
+  local es=https://elasticsearch-sample-es-http:9200 es_auth=(-k -u "elastic:${es_pw}")
+  # Run the lifecycle CronJob once instead of waiting for its schedule. It uses its own
+  # file-realm user and ends with its health checks.
+  run_job eck-lifecycle e2e-lifecycle 300
+  grep -q '^Health: OK' <<<"$JOB_LOG" || fail "the lifecycle job found problems"
+  assert_body elastic-system "$es/_snapshot/mip-snapshots" \
+    '"location":"/usr/share/elasticsearch/snapshots/mip-snapshots"' \
+    "the repository is a subdirectory of the volume" "${es_auth[@]}"
   assert_body elastic-system "$es/_snapshot/mip-snapshots/_verify" '"nodes"' \
-    "every ES node can write the snapshot repository" -k -u "elastic:${es_pw}" -X POST
+    "every ES node can write the snapshot repository" "${es_auth[@]}" -X POST
   assert_body elastic-system "$es/_ilm/policy/filebeat,metricbeat" \
     '"wait_for_snapshot":\{"policy":"daily-snapshots"\}' \
-    "ILM policies delete only after a snapshot" -k -u "elastic:${es_pw}"
+    "ILM policies delete only after a snapshot" "${es_auth[@]}"
   # An index that the snapshot policy selects (the Beats are off here), then one run of the policy.
-  probe_curl elastic-system -k -u "elastic:${es_pw}" \
+  probe_curl elastic-system "${es_auth[@]}" \
     -X POST -H 'Content-Type: application/json' -d '{"probe":"e2e"}' \
     "$es/filebeat-e2e/_doc?refresh=true" >/dev/null \
     || fail "cannot write to the index filebeat-e2e"
   local snapshot
-  snapshot=$(probe_curl elastic-system -k -u "elastic:${es_pw}" -X POST \
-    "$es/_slm/policy/daily-snapshots/_execute" | sed -n 's/.*"snapshot_name":"\([^"]*\)".*/\1/p')
-  [[ -n "$snapshot" ]] || fail "snapshot policy daily-snapshots did not start a snapshot"
-  retry 30 5 "snapshot $snapshot did not succeed" \
-    bash -c "kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 -k -u 'elastic:${es_pw}' \
-      '$es/_snapshot/mip-snapshots/$snapshot' | grep -q '\"state\":\"SUCCESS\"'"
+  snapshot=$(take_snapshot "$es" "${es_auth[@]}")
   echo "OK: snapshot $snapshot of the policy daily-snapshots succeeded"
 
   step "Verify the copy of the snapshot repository"
-  kubectl -n elastic-system create job --from=cronjob/eck-snapshot-copy e2e-snapshot-copy
-  kubectl -n elastic-system wait --for=condition=complete job/e2e-snapshot-copy --timeout=180s \
-    || { kubectl -n elastic-system logs job/e2e-snapshot-copy >&2 || true; fail "snapshot copy job did not complete"; }
-  local copy_log
-  copy_log=$(kubectl -n elastic-system logs job/e2e-snapshot-copy)
-  echo "$copy_log"
-  grep -qE '^snapshots in the copy: [1-9]' <<<"$copy_log" || fail "the copy holds no snapshot"
+  run_job eck-snapshot-copy e2e-snapshot-copy 300
+  grep -q '(readonly) to /copy/' <<<"$JOB_LOG" \
+    || fail "the copy job did not fall back to a read-only repository"
+  grep -qE '^snapshots in the copy: [1-9]' <<<"$JOB_LOG" || fail "the copy holds no snapshot"
   echo "OK: the copy volume holds the snapshot"
+  kubectl -n elastic-system logs "job/e2e-snapshot-copy" -c view
+  local repo_settings
+  repo_settings=$(probe_curl elastic-system "${es_auth[@]}" "$es/_snapshot/mip-snapshots")
+  grep -q readonly <<<"$repo_settings" && fail "the repository is still read-only: $repo_settings"
+  take_snapshot "$es" "${es_auth[@]}" >/dev/null
+  echo "OK: the repository is writable again after the copy"
+
+  step "Verify a restore from the copy"
+  run_job eck-snapshot-stage e2e-snapshot-stage 300
+  local staged=/usr/share/elasticsearch/snapshots-restore/mip-snapshots
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d "{\"type\":\"fs\",\"settings\":{\"location\":\"$staged\",\"readonly\":true}}" \
+    "$es/_snapshot/e2e-from-copy" >/dev/null || fail "cannot register the staged copy"
+  assert_body elastic-system "$es/_snapshot/e2e-from-copy/_verify_integrity" '"result":"pass"' \
+    "the staged copy passes the repository integrity check" "${es_auth[@]}" -X POST --max-time 120
+  # shellcheck disable=SC2016  # $1 is the rename replacement of Elasticsearch
+  probe_curl elastic-system "${es_auth[@]}" -X POST -H 'Content-Type: application/json' \
+    -d '{"indices":"filebeat-e2e","rename_pattern":"(.+)","rename_replacement":"restored-$1","ignore_index_settings":["index.lifecycle.name"]}' \
+    "$es/_snapshot/e2e-from-copy/$snapshot/_restore?wait_for_completion=true" >/dev/null \
+    || fail "cannot restore $snapshot from the staged copy"
+  assert_body elastic-system "$es/restored-filebeat-e2e/_search?q=probe:e2e" '"value":[1-9]' \
+    "the document restored from the copy is readable" "${es_auth[@]}"
+  probe_curl elastic-system "${es_auth[@]}" -X DELETE "$es/_snapshot/e2e-from-copy" >/dev/null \
+    || fail "cannot unregister the staged copy"
+
+  step "Verify that the lifecycle job undoes changes"
+  # An added phase, and a read-only repository with an expired lease, as a killed copy job
+  # leaves it.
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d '{"policy":{"phases":{"hot":{"min_age":"0ms","actions":{"rollover":{"max_age":"1d","max_primary_shard_size":"10gb"}}},"warm":{"min_age":"1d","actions":{"readonly":{}}},"delete":{"min_age":"30d","actions":{"wait_for_snapshot":{"policy":"daily-snapshots"},"delete":{}}}}}}' \
+    "$es/_ilm/policy/filebeat" >/dev/null || fail "cannot change the ILM policy filebeat"
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d '{"type":"fs","settings":{"location":"/usr/share/elasticsearch/snapshots/mip-snapshots","compress":true,"readonly":true,"eck_copy_lease_until":"2020-01-01T00:00:00+00:00"}}' \
+    "$es/_snapshot/mip-snapshots" >/dev/null || fail "cannot make the repository read-only"
+  run_job eck-lifecycle e2e-lifecycle-repair 300
+  grep -q '^Health: OK' <<<"$JOB_LOG" || fail "the lifecycle job found problems"
+  probe_curl elastic-system "${es_auth[@]}" "$es/_ilm/policy/filebeat" | grep -q '"warm"' \
+    && fail "the lifecycle job kept the added phase warm"
+  probe_curl elastic-system "${es_auth[@]}" "$es/_snapshot/mip-snapshots" | grep -q readonly \
+    && fail "the lifecycle job left the repository read-only"
+  echo "OK: the lifecycle job removed the added phase and made the repository writable"
+}
+
+# run_job <cronjob> <job> <timeout-seconds> — run a job from an eck CronJob in elastic-system
+# and wait for it. Sets JOB_LOG to the log of its main container.
+run_job() {
+  local cronjob=$1 job=$2 timeout=$3
+  kubectl -n elastic-system create job --from="cronjob/$cronjob" "$job"
+  if ! kubectl -n elastic-system wait --for=condition=complete "job/$job" --timeout="${timeout}s"; then
+    kubectl -n elastic-system logs "job/$job" --all-containers >&2 || true
+    fail "job $job did not complete"
+  fi
+  JOB_LOG=$(kubectl -n elastic-system logs "job/$job")
+  echo "$JOB_LOG"
+}
+
+# take_snapshot <es-url> <curl-args...> — run the snapshot policy once, wait for success, and
+# print the snapshot name.
+take_snapshot() {
+  local es=$1 snapshot
+  shift
+  snapshot=$(probe_curl elastic-system "$@" -X POST "$es/_slm/policy/daily-snapshots/_execute" \
+    | sed -n 's/.*"snapshot_name":"\([^"]*\)".*/\1/p')
+  [[ -n "$snapshot" ]] || fail "snapshot policy daily-snapshots did not start a snapshot"
+  retry 30 5 "snapshot $snapshot did not succeed" \
+    bash -c "kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 $(printf '%q ' "$@") \
+      '$es/_snapshot/mip-snapshots/$snapshot' | grep -q '\"state\":\"SUCCESS\"'"
+  echo "$snapshot"
 }
 
 profile_haproxy() {
