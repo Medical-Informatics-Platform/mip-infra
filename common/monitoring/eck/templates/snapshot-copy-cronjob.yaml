@@ -132,9 +132,9 @@ spec:
                   readOnly: true
                 - name: copy
                   mountPath: /copy
+                # Writes result.json for the sidecar.
                 - name: run
                   mountPath: /run/copy
-                  readOnly: true
                 - name: copy-tmp
                   mountPath: /tmp
           volumes:

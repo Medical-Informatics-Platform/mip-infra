@@ -7,8 +7,8 @@ Commands:
 - staging: runs in the CronJob <release>-snapshot-stage, started by hand for a restore. ACTION
   list prints the generations in the copy and their snapshots; stage copies a lineage of the
   copy to the staging directory on the repository volume, with MAX_GENERATION set only up to
-  that index-N; clear deletes the staging directory. list and stage lock the copy volume, as
-  the sidecar of a copy job does (snapshot_view.py): they fail while a copy job runs.
+  that index-N; clear deletes the staging directory. list and stage take the locks of the copy
+  job: they fail while a copy job runs.
 
 The copy volume:
   /copy/<repository>/.lock      held by a copy run; a second run stops at once
@@ -19,7 +19,7 @@ A lineage is named after the uuid of the repository, read from its newest index-
 names repeat in a repository. When the uuid changes (the repository volume was emptied or
 replaced), or an index-N of the same name has other content (the volume was set back to an
 older state), the copy starts a new lineage: <uuid>, or <uuid>.2, .3 and so on. The old one
-stays, and its files are deleted KEEP_DAYS after they were written.
+stays, and is deleted as a whole when its newest file is older than KEEP_DAYS.
 
 Rules of the copy:
 - Only the directory <repository> on the copy volume and the repository view are read or
@@ -33,7 +33,7 @@ Rules of the copy:
   Elasticsearch reads the highest index-N generation. The tests-* directories of a repository
   verification are not copied either.
 - A file of the current lineage is deleted when it is older than KEEP_DAYS and the repository
-  no longer has it; a file of an older lineage when it is older than KEEP_DAYS. The cleanup
+  no longer has it. The cleanup
   runs before the copy, so a full volume can recover.
 - A directory or file that cannot be read fails the run.
 """
@@ -50,6 +50,7 @@ from datetime import UTC, datetime
 from pathlib import Path
 
 VIEW_FILE = Path("/run/copy/view.json")
+RESULT_FILE = Path("/run/copy/result.json")
 COPY_ROOT = Path("/copy")
 REPOSITORY_ROOT = Path("/repository")
 PARTIAL = ".part"
@@ -152,23 +153,28 @@ def clean_up(
 ) -> int:
     deleted = 0
     for lineage in sorted(entry for entry in base.iterdir() if entry.is_dir()):
-        for relative, stat in walk(lineage).items():
+        files = walk(lineage)
+        if lineage.name != current:
+            # An old lineage goes as a whole: its newest generations may still need old files.
+            newest = max((stat.st_mtime for stat in files.values()), default=0)
+            if now - newest > keep_seconds:
+                shutil.rmtree(lineage)
+                deleted += len(files)
+            continue
+        for relative, stat in files.items():
             path = lineage / relative
             if path.name.endswith(PARTIAL):
                 # Left by a run that stopped during a copy.
                 path.unlink()
                 continue
-            old = now - stat.st_mtime > keep_seconds
-            if old and (lineage.name != current or relative not in source_files):
+            if now - stat.st_mtime > keep_seconds and relative not in source_files:
                 path.unlink()
                 deleted += 1
         # Empty directories, deepest first.
         for directory, _, _ in sorted(
             os.walk(lineage), key=lambda entry: -entry[0].count(os.sep)
         ):
-            if not os.listdir(directory) and (
-                Path(directory) != lineage or lineage.name != current
-            ):
+            if not os.listdir(directory) and Path(directory) != lineage:
                 os.rmdir(directory)
     return deleted
 
@@ -290,7 +296,26 @@ def copy_locked(source: Path, base: Path, mode: str) -> int:
     summary(target)
     for relative in mismatched:
         print(f"PROBLEM: {relative} has another size in the copy", file=sys.stderr)
-    return 1 if mismatched else 0
+    if mismatched:
+        return 1
+    # For the sidecar: it stores the time of the last successful copy in Elasticsearch, where
+    # the lifecycle job checks it.
+    result = {"time": time.time(), "lineage": lineage, "mode": mode}
+    partial = RESULT_FILE.with_suffix(PARTIAL)
+    partial.write_text(json.dumps(result))
+    os.replace(partial, RESULT_FILE)
+    return 0
+
+
+def try_lock(path: Path) -> int | None:
+    """An exclusive lock on a file or directory, read-only. None when it is held elsewhere."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
 
 
 def staging(repository: str) -> int:
@@ -301,19 +326,27 @@ def staging(repository: str) -> int:
     if action == "clear":
         if target.exists():
             shutil.rmtree(target)
+        target.with_name(target.name + ".lineage").unlink(missing_ok=True)
         print(f"Deleted {target}")
         return 0
-    # The same lock as the sidecar of the copy job: no copy run changes the copy meanwhile.
-    descriptor = os.open(COPY_ROOT, os.O_RDONLY)
+    # The lock of the sidecar of the copy job, and the lock of its copy container, which the
+    # copy container holds for the whole copy, also while the sidecar restarts.
+    paths = [COPY_ROOT] + ([base / LOCK] if (base / LOCK).exists() else [])
+    descriptors = []
     try:
-        try:
-            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        except BlockingIOError:
-            print("A copy job uses the copy volume: start again later", file=sys.stderr)
-            return 1
+        for path in paths:
+            descriptor = try_lock(path)
+            if descriptor is None:
+                print(
+                    "A copy job uses the copy volume: start again later",
+                    file=sys.stderr,
+                )
+                return 1
+            descriptors.append(descriptor)
         return stage_locked(action, base, lineage, target)
     finally:
-        os.close(descriptor)
+        for descriptor in descriptors:
+            os.close(descriptor)
 
 
 def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> int:
@@ -338,6 +371,17 @@ def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> 
     if max_generation is not None and Path(f"index-{value}") not in source_files:
         print(f"The copy has no index-{value} in {lineage}", file=sys.stderr)
         return 1
+    # The lineage in the staging directory, in a file next to it: index-N names repeat across
+    # lineages, so a staging directory of another lineage cannot be reused.
+    marker = target.with_name(target.name + ".lineage")
+    staged = marker.read_text().strip() if marker.exists() else None
+    if target.exists() and any(target.iterdir()) and staged != lineage:
+        print(
+            f"{target} holds the lineage {staged}, not {lineage}: run ACTION=clear first",
+            file=sys.stderr,
+        )
+        return 1
+    marker.write_text(lineage + "\n")
     target.mkdir(exist_ok=True)
     if max_generation is not None:
         # From an earlier run with a higher MAX_GENERATION, or none.

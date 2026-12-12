@@ -8,11 +8,21 @@
 {{- $hot := dict "min_age" "0ms" "actions" (dict "rollover" (dict "max_age" $lc.rollover.maxAge "max_primary_shard_size" $lc.rollover.maxPrimaryShardSize)) }}
 {{- $delete := dict "min_age" (printf "%dd" (int $lc.onlineDays)) "actions" (dict "wait_for_snapshot" (dict "policy" $lc.snapshots.policy) "delete" (dict)) }}
 {{- $ilm := dict "policy" (dict "phases" (dict "hot" $hot "delete" $delete)) }}
-{{- $health := dict "indices" $lc.snapshots.indices "maxSnapshotAgeHours" $lc.health.maxSnapshotAgeHours "maxWaitForSnapshotHours" $lc.health.maxWaitForSnapshotHours "maxDiskPercent" $lc.health.maxDiskPercent "indicators" $lc.health.indicators }}
+{{- $health := dict "indices" $lc.snapshots.indices "maxSnapshotAgeHours" $lc.health.maxSnapshotAgeHours "maxCopyAgeHours" $lc.health.maxCopyAgeHours "maxWaitForSnapshotHours" $lc.health.maxWaitForSnapshotHours "maxDiskPercent" $lc.health.maxDiskPercent "indicators" $lc.health.indicators }}
 {{- $teams := .Values.alertNotifier.teams | default dict }}
-{{- $notify := dict "teams" (and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false)) }}
+{{- /* Without its last message, the lifecycle job sends only at hours divisible by unreadHours:
+6 with the hourly default schedule, 1 (every run) with any other, so that no schedule silences
+it. */}}
+{{- $unreadHours := ternary 6 1 (eq (index (splitList " " $lc.schedule) 1) "*") }}
+{{- $notify := dict "teams" (and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false)) "unreadHours" $unreadHours }}
 {{- $cp := $lc.copy }}
+{{- /* A longer copy lease would pass the 48-hour limit after which the lifecycle job takes a
+lease for a manual one (files/lifecycle.py). */}}
+{{- if gt (int $cp.deadlineHours) 47 }}
+{{- fail "lifecycle.copy.deadlineHours must be at most 47" }}
+{{- end }}
 {{- $copy := dict
+  "enabled" $cp.enabled
   "mode" $cp.mode
   "volumeSnapshotClassName" $cp.volumeSnapshotClassName
   "snapshotTimeoutMinutes" $cp.snapshotTimeoutMinutes

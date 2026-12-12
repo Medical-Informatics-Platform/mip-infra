@@ -497,6 +497,11 @@ MANIFEST
   grep -qE '^snapshots in the copy: [1-9]' <<<"$JOB_LOG" || fail "the copy holds no snapshot"
   echo "OK: the copy volume holds the snapshot"
   kubectl -n elastic-system logs "job/e2e-snapshot-copy-$run" -c view
+  # The sidecar stores the time of the copy, which the lifecycle job checks.
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/eck-lifecycle-state/_doc/copy") \
+    || fail "the copy job stored no result"
+  grep -q '"lastSuccess"' <<<"$body" || fail "the stored copy result has no time: $body"
+  echo "OK: the copy job stored the time of the copy"
   body=$(probe_curl elastic-system "${es_auth[@]}" "$es/_snapshot/mip-snapshots") \
     || fail "cannot read the repository settings"
   if grep -q readonly <<<"$body"; then fail "the repository is still read-only: $body"; fi

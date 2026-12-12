@@ -157,6 +157,8 @@ lifecycle:
   health:
     # Hours since the last successful snapshot.
     maxSnapshotAgeHours: 36
+    # Hours since the last successful copy (lifecycle.copy).
+    maxCopyAgeHours: 36
     # Hours an index may wait for a snapshot before ILM deletes it.
     maxWaitForSnapshotHours: 48
     # Disk use of any Elasticsearch node. The disk watermarks of Elasticsearch are 85, 90 and
@@ -198,7 +200,7 @@ lifecycle:
     # In readonly mode, how long to wait for a running snapshot or deletion to end.
     readOnlyTimeoutMinutes: 60
     # The job is stopped after this time, and the repository is writable again. The next run
-    # continues the copy. The first copy is the longest.
+    # continues the copy. The first copy is the longest. At most 47.
     deadlineHours: 12
     # A file is deleted from the copy when it is older than this and the repository no longer
     # has it. A data file is written when its index is first snapshot, and the last snapshot

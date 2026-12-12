@@ -10,9 +10,11 @@ user who last wrote their policy: SLM takes the scheduled snapshots (create_snap
 over and deletes the Beats indices (manage). SLM deletes expired snapshots itself. The index
 eck-lifecycle-state holds the last Teams message sent (files/lifecycle.py).
 
-eck-snapshot-copy, for the sidecar of the copy job: reads and writes the repository settings
-only, to make the repository read-only. The sidecar has a Kubernetes token too, so it gets the
-least.
+eck-snapshot-copy, for the sidecar of the copy job: reads and writes the repository settings,
+to make the repository read-only, and writes the time of the last successful copy to the index
+eck-lifecycle-state. The sidecar has a Kubernetes token too, so it gets the least. Elasticsearch
+grants repository writes for all repositories: it could register another repository too. The
+lifecycle job writes mip-snapshots back within an hour.
 
 Neither can delete a repository or a snapshot, read documents, or manage users.
 */}}
@@ -28,7 +30,9 @@ Neither can delete a repository or a snapshot, read documents, or manage users.
 {{- $users = append $users (dict
   "name" $lc.copy.user.name
   "secret" (printf "%s-snapshot-copy-user" .Release.Name)
-  "role" (dict "cluster" (list "cluster:admin/repository/get" "cluster:admin/repository/put"))) }}
+  "role" (dict
+    "cluster" (list "cluster:admin/repository/get" "cluster:admin/repository/put")
+    "indices" (list (dict "names" (list "eck-lifecycle-state") "privileges" (list "index" "create_index" "view_index_metadata"))))) }}
 {{- end }}
 {{- $roles := dict }}
 {{- range $users }}

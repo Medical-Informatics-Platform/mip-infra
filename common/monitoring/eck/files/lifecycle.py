@@ -9,7 +9,8 @@ values.
    repository, and the ILM policies name the snapshot policy.
 2. The copy job (snapshot_view.py) keeps the repository read-only during a copy, under a
    lease in the repository settings. After the lease ends, the repository is made writable.
-3. Health checks. Every problem is printed and fails the job. With Teams configured, the
+3. Health checks, also of the copy job: the time of its last success is in the index
+   eck-lifecycle-state. Every problem is printed and fails the job. With Teams configured, the
    problems are sent there: when they change, once a day while they last, and once when they
    are resolved. The last message sent is in the index eck-lifecycle-state.
 """
@@ -28,20 +29,19 @@ from es_client import (
     LEASE_UNTIL,
     Elasticsearch,
     ElasticsearchError,
+    get_state,
     load_config,
+    put_state,
     read_lease,
     same,
 )
 
 NOTIFY_DIR = Path("/etc/notify")
-STATE_INDEX = "eck-lifecycle-state"
 STATE_ID = "notify"
 REMINDER_HOURS = 24
 # A lease longer than this, or than the lease of the copy job if that is longer, is not from a
 # copy job.
 MAX_LEASE_HOURS = 48
-# When the last message sent cannot be read, as when Elasticsearch is down.
-UNREAD_HOURS = 6
 # Fields that Elasticsearch adds itself: to the delete action of an ILM policy, and to a
 # repository that holds a snapshot.
 ILM_DEFAULTS = frozenset({"delete_searchable_snapshot"})
@@ -150,6 +150,18 @@ def check_health(es: Elasticsearch, config: dict) -> Problems:
             f"no successful snapshot of the policy {policy} for {hours:.0f} hours"
         )
 
+    if config["copy"].get("enabled"):
+        # The sidecar of the copy job writes the time of the last successful copy.
+        copied = get_state(es, "copy").get("lastSuccess")
+        hours = (now_ms / 1000 - (copied or info["modified_date_millis"] / 1000)) / 3600
+        if hours > health["maxCopyAgeHours"]:
+            problems["copy-age"] = (
+                f"no successful copy of the repository for {hours:.0f} hours"
+                if copied
+                else f"no successful copy of the repository in the {hours:.0f} hours"
+                " since the snapshot policy was written"
+            )
+
     indicators = es.request("GET", "_health_report?verbose=false")["indicators"]
     for name in health["indicators"]:
         indicator = indicators.get(name)
@@ -204,15 +216,11 @@ def run(es: Elasticsearch, config: dict) -> Problems:
 
 
 def load_state(es: Elasticsearch) -> dict:
-    answer = es.request("GET", f"{STATE_INDEX}/_doc/{STATE_ID}")
-    return (answer or {}).get("_source", {})
+    return get_state(es, STATE_ID)
 
 
 def save_state(es: Elasticsearch, state: dict) -> None:
-    if es.request("GET", STATE_INDEX) is None:
-        settings = {"index": {"number_of_shards": 1, "auto_expand_replicas": "0-1"}}
-        es.request("PUT", STATE_INDEX, {"settings": settings})
-    es.request("PUT", f"{STATE_INDEX}/_doc/{STATE_ID}", state)
+    put_state(es, STATE_ID, state)
 
 
 def post_to_teams(url: str, text: str) -> None:
@@ -250,10 +258,12 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
     try:
         state = load_state(es)
     except Exception as error:
-        # Without the last message, send only every UNREAD_HOURS: the job runs every hour.
+        # Without the last message, send only every unreadHours. The chart sets 6 for the
+        # hourly default schedule and 1, every run, for any other schedule.
         print(f"Cannot read the last message sent: {error}", file=sys.stderr)
-        if datetime.now(UTC).hour % UNREAD_HOURS:
-            print(f"Teams: sent only at hours divisible by {UNREAD_HOURS} (UTC)")
+        hours = config["notify"].get("unreadHours", 1)
+        if datetime.now(UTC).hour % hours:
+            print(f"Teams: sent only at hours divisible by {hours} (UTC)")
             return
         state = None
     keys = sorted(problems)

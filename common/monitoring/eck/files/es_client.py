@@ -21,6 +21,10 @@ PASSWORD_FILE = Path("/etc/es-user/password")
 CA_FILE = Path("/etc/es-ca/ca.crt")
 TIMEOUT_SECONDS = 30
 
+# Index of the small state documents of the jobs: the last Teams message sent (lifecycle.py)
+# and the last successful copy (snapshot_view.py).
+STATE_INDEX = "eck-lifecycle-state"
+
 # Repository settings of the lease: until when the copy job may keep the repository
 # read-only, and which Job holds it (its uid).
 LEASE_UNTIL = "eck_copy_lease_until"
@@ -82,6 +86,24 @@ class Elasticsearch:
                 method, path, error.code, error.read().decode(errors="replace")
             ) from None
         return json.loads(text) if text else {}
+
+
+def get_state(es: Elasticsearch, name: str) -> dict:
+    """A state document, {} if there is none yet."""
+    answer = es.request("GET", f"{STATE_INDEX}/_doc/{name}")
+    return (answer or {}).get("_source", {})
+
+
+def put_state(es: Elasticsearch, name: str, document: dict) -> None:
+    if es.request("GET", STATE_INDEX) is None:
+        settings = {"index": {"number_of_shards": 1, "auto_expand_replicas": "0-1"}}
+        try:
+            es.request("PUT", STATE_INDEX, {"settings": settings})
+        except ElasticsearchError as error:
+            # The other job created it meanwhile.
+            if error.status != 400 or "already_exists" not in error.answer:
+                raise
+    es.request("PUT", f"{STATE_INDEX}/_doc/{name}", document)
 
 
 @dataclass(frozen=True)

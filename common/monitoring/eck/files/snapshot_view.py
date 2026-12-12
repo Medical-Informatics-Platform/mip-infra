@@ -22,7 +22,8 @@ is killed, the lifecycle job makes the repository writable after the lease.
 
 The view is written to /run/copy/view.json, {"mode", "path"} or {"error"}. The copy container
 starts after that file exists (startup probe). On SIGTERM, sent when the copy container has
-ended or the job deadline has passed, the view is closed.
+ended or the job deadline has passed, the sidecar stores the time of a successful copy
+(/run/copy/result.json) in the index eck-lifecycle-state, and closes the view.
 """
 
 import fcntl
@@ -40,6 +41,7 @@ from es_client import (
     Elasticsearch,
     ElasticsearchError,
     load_config,
+    put_state,
     read_lease,
     tls_context,
     with_lease,
@@ -47,6 +49,7 @@ from es_client import (
 )
 
 VIEW_FILE = Path("/run/copy/view.json")
+RESULT_FILE = Path("/run/copy/result.json")
 COPY_MOUNT = Path("/copy")
 REPOSITORY_MOUNT = Path("/repository")
 SNAP_DIR = REPOSITORY_MOUNT / ".snap"
@@ -251,10 +254,11 @@ def take_volume_snapshot(config: dict) -> dict:
         "spec": spec,
     }
     # No snapshot or deletion may write while the VolumeSnapshot is taken: the copy is
-    # incremental and would keep a half-written file.
-    make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
+    # incremental and would keep a half-written file. make_writable below also ends a lease
+    # that Elasticsearch set although its answer was lost.
     created = False
     try:
+        make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
         status, answer = kube.request("POST", base, body)
         if status not in (200, 201):
             raise Unavailable(
@@ -315,7 +319,13 @@ def open_view(config: dict) -> dict:
                     f"No CephFS snapshot ({error}): the repository is read-only"
                     " during the copy"
                 )
-        make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
+        try:
+            make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
+        except Exception:
+            # Elasticsearch may have set the lease although its answer was lost: end it if it
+            # is ours. A lease of another Job is left alone.
+            make_writable(config)
+            raise
         return {
             "mode": "readonly",
             "path": str(REPOSITORY_MOUNT / config["repository"]["name"]),
@@ -324,6 +334,28 @@ def open_view(config: dict) -> dict:
         raise
     except Exception as error:
         return {"error": f"{type(error).__name__}: {error}"}
+
+
+def report_copy(config: dict) -> None:
+    """Store the time of the last successful copy, which the copy container wrote to
+    RESULT_FILE, in Elasticsearch: the lifecycle job reports when it is too old."""
+    if not RESULT_FILE.exists():
+        print("The copy did not succeed: nothing to report")
+        return
+    result = json.loads(RESULT_FILE.read_text())
+    document = {
+        "lastSuccess": result["time"],
+        "lineage": result["lineage"],
+        "mode": result["mode"],
+    }
+    for attempt in range(1, 4):
+        try:
+            put_state(Elasticsearch(config, config["copy"]["user"]), "copy", document)
+            print("Reported the successful copy")
+            return
+        except Exception as error:
+            print(f"Attempt {attempt} to report the copy: {error}", file=sys.stderr)
+            time.sleep(5)
 
 
 def release(config: dict, view: dict) -> None:
@@ -387,6 +419,7 @@ def main() -> int:
             print(f"No view of the repository: {view['error']}", file=sys.stderr)
     while not stopping:
         time.sleep(1)
+    report_copy(config)
     release(config, view)
     return 0
 
