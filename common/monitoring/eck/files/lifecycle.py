@@ -1,19 +1,21 @@
 """Write the snapshot repository and the lifecycle policies, then check that backups work.
 
-Runs as the CronJob <release>-lifecycle (templates/lifecycle-cronjob.yaml). The settings come
-from config.json in the ConfigMap <release>-lifecycle, rendered from the chart values.
+Runs as the CronJob <release>-lifecycle (templates/lifecycle-cronjob.yaml), every hour. The
+settings come from config.json in the ConfigMap <release>-lifecycle, rendered from the chart
+values.
 
 1. The snapshot repository, the snapshot policy and the ILM policies are written when they
    are missing or differ from config.json. The order matters: the snapshot policy needs the
    repository, and the ILM policies name the snapshot policy.
-2. The snapshot copy job (snapshot_view.py) can leave the repository read-only if it is killed.
-   Its lease is in the repository settings: after the lease ends, the repository is made
-   writable again.
-3. Health checks. Every problem is printed, sent to Teams or Webex when configured, and the job
-   fails, so Argo CD shows the CronJob as Degraded.
+2. The copy job (snapshot_view.py) keeps the repository read-only during a copy, under a
+   lease in the repository settings. After the lease ends, the repository is made writable.
+3. Health checks. Every problem is printed and fails the job. With Teams configured, the
+   problems are sent there: when they change, once a day while they last, and once when they
+   are resolved. The last message sent is in the index eck-lifecycle-state.
 """
 
 import json
+import signal
 import sys
 import time
 import urllib.error
@@ -21,52 +23,77 @@ import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from es_client import Elasticsearch, ElasticsearchError, load_config, same
+from es_client import (
+    LEASE_HOLDER,
+    LEASE_UNTIL,
+    Elasticsearch,
+    ElasticsearchError,
+    load_config,
+    read_lease,
+    same,
+)
 
 NOTIFY_DIR = Path("/etc/notify")
+STATE_INDEX = "eck-lifecycle-state"
+STATE_ID = "notify"
+REMINDER_HOURS = 24
+# When the last message sent cannot be read, as when Elasticsearch is down.
+UNREAD_HOURS = 6
 # Fields that Elasticsearch adds itself: to the delete action of an ILM policy, and to a
 # repository that holds a snapshot.
 ILM_DEFAULTS = frozenset({"delete_searchable_snapshot"})
-REPOSITORY_DEFAULTS = frozenset({"uuid"})
+REPOSITORY_DEFAULTS = frozenset({"uuid", LEASE_UNTIL, LEASE_HOLDER})
 ATTEMPTS = 4
 RETRY_SECONDS = 30
+# The CronJob deadline is 600 s: stop retrying in time to report.
+BUDGET_SECONDS = 300
+
+# A problem has a stable key, so a message is sent again only when the set of keys changes.
+Problems = dict[str, str]
 
 
-def ensure_repository(es: Elasticsearch, config: dict, problems: list[str]) -> None:
+def ensure_repository(es: Elasticsearch, config: dict, problems: Problems) -> None:
     name = config["repository"]["name"]
     desired = config["repository"]["body"]
-    lease_setting = config["leaseSetting"]
     answer = es.request("GET", f"_snapshot/{name}")
     current = answer.get(name) if answer else None
     if current is not None:
-        settings = current.get("settings", {})
-        if settings.get("readonly") == "true":
-            lease = settings.get(lease_setting)
-            if lease is None:
-                problems.append(
-                    f"the repository {name} is read-only, and not for the copy job"
+        lease = read_lease(current.get("settings", {}))
+        now = datetime.now(UTC)
+        if lease.readonly:
+            if lease.until is None:
+                problems["repository-read-only"] = (
+                    f"the repository {name} is read-only, and not by the copy job"
                 )
                 return
-            now = datetime.now(UTC)
-            until = datetime.fromisoformat(lease)
-            if until > now + timedelta(minutes=config["copy"]["leaseMinutes"]):
+            if lease.until > now + timedelta(minutes=config["copy"]["leaseMinutes"]):
                 # Longer than a copy job can run: not set by it. Snapshots would stop.
-                problems.append(
-                    f"the repository {name} was read-only until {lease}, longer than a copy"
+                problems["repository-lease"] = (
+                    f"the repository {name} was read-only until {lease.until},"
+                    " longer than a copy can run"
                 )
-            elif until > now:
+            elif lease.until > now:
                 print(
-                    f"OK: the repository {name} is read-only for the copy job until {lease}"
+                    f"OK: the repository {name} is read-only for the copy Job"
+                    f" {lease.holder} until {lease.until}"
                 )
                 return
             else:
                 print(
-                    f"The copy job left the repository {name} read-only until {lease}: undo it"
+                    f"The copy Job {lease.holder} left the repository {name} read-only"
+                    f" until {lease.until}: undo it"
                 )
-        elif same(current, desired, REPOSITORY_DEFAULTS | {lease_setting}):
+        elif same(current, desired, REPOSITORY_DEFAULTS):
             print(f"OK: the repository {name} is up to date")
             return
-    es.request("PUT", f"_snapshot/{name}", desired)
+    try:
+        es.request("PUT", f"_snapshot/{name}", desired)
+    except ElasticsearchError as error:
+        # 409: a snapshot, deletion or restore uses the repository. Try at the next run.
+        if error.status != 409:
+            raise
+        problems["repository-in-use"] = f"cannot write the repository {name}: {error}"
+        return
     print(f"OK: PUT /_snapshot/{name}")
 
 
@@ -88,9 +115,9 @@ def ensure_policy(
     print(f"OK: PUT /{path}/{name}")
 
 
-def check_health(es: Elasticsearch, config: dict) -> list[str]:
+def check_health(es: Elasticsearch, config: dict) -> Problems:
     health = config["health"]
-    problems = []
+    problems: Problems = {}
     now_ms = time.time() * 1000
 
     policy = config["snapshotPolicy"]["name"]
@@ -99,13 +126,13 @@ def check_health(es: Elasticsearch, config: dict) -> list[str]:
     failure = info.get("last_failure")
     if failure and failure["time"] > (success or 0):
         details = failure.get("details", "")[:300]
-        problems.append(
+        problems["snapshot-failed"] = (
             f"the last snapshot of the policy {policy} failed: {details}"
         )
     # Without any success, count from when the policy was written.
     hours = (now_ms - (success or info["modified_date_millis"])) / 3_600_000
     if hours > health["maxSnapshotAgeHours"]:
-        problems.append(
+        problems["snapshot-age"] = (
             f"no successful snapshot of the policy {policy} for {hours:.0f} hours"
         )
 
@@ -113,14 +140,15 @@ def check_health(es: Elasticsearch, config: dict) -> list[str]:
     for name in health["indicators"]:
         indicator = indicators.get(name)
         if indicator and indicator["status"] != "green":
-            problems.append(
-                f"health indicator {name} is {indicator['status']}: {indicator.get('symptom', '')}"
+            problems[f"indicator:{name}"] = (
+                f"health indicator {name} is {indicator['status']}:"
+                f" {indicator.get('symptom', '')}"
             )
 
     for node in es.request("GET", "_cat/allocation?format=json&bytes=b"):
         percent = node.get("disk.percent")
         if percent is not None and int(percent) > health["maxDiskPercent"]:
-            problems.append(
+            problems[f"disk:{node['node']}"] = (
                 f"node {node['node']} uses {percent}% of its disk"
                 f" (limit {health['maxDiskPercent']}%)"
             )
@@ -133,73 +161,20 @@ def check_health(es: Elasticsearch, config: dict) -> list[str]:
         if state.get("step") == "ERROR":
             info = state.get("step_info", {})
             reason = info.get("reason") or info.get("type", "")
-            problems.append(
+            problems[f"ilm-error:{index}"] = (
                 f"ILM error on {index} in step {state.get('failed_step')}: {reason}"
             )
         elif state.get("action") == "wait_for_snapshot":
             hours = (now_ms - state.get("action_time_millis", now_ms)) / 3_600_000
             if hours > health["maxWaitForSnapshotHours"]:
-                problems.append(f"{index} has waited {hours:.0f} hours for a snapshot")
+                problems[f"ilm-wait:{index}"] = (
+                    f"{index} has waited {hours:.0f} hours for a snapshot"
+                )
     return problems
 
 
-def post(url: str, body: dict, headers: dict | None = None) -> None:
-    request = urllib.request.Request(
-        url,
-        data=json.dumps(body).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json", **(headers or {})},
-    )
-    with urllib.request.urlopen(request, timeout=30):
-        pass
-
-
-def secret(name: str) -> str:
-    path = NOTIFY_DIR / name
-    return path.read_text().strip() if path.exists() else ""
-
-
-def notify(config: dict, problems: list[str]) -> None:
-    """Send the problems to Teams and Webex, with the credentials of the alert notifier."""
-    settings = config.get("notify") or {}
-    text = f"Elasticsearch backups ({config['source']}):\n" + "\n".join(
-        f"- {problem}" for problem in problems
-    )
-    if settings.get("teams") and (url := secret("teams-webhook")):
-        card = {
-            "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-            "type": "AdaptiveCard",
-            "version": "1.4",
-            "body": [{"type": "TextBlock", "text": text, "wrap": True}],
-        }
-        attachment = {
-            "contentType": "application/vnd.microsoft.card.adaptive",
-            "content": card,
-        }
-        try:
-            post(url, {"type": "message", "attachments": [attachment]})
-            print("Sent the problems to Teams")
-        except (urllib.error.URLError, OSError) as error:
-            print(f"Cannot send to Teams: {error}", file=sys.stderr)
-    if settings.get("webex") and (token := secret("webex-token")):
-        target = (
-            {"roomId": room}
-            if (room := secret("webex-room"))
-            else {"toPersonEmail": settings.get("webexPersonEmail", "")}
-        )
-        try:
-            post(
-                "https://webexapis.com/v1/messages",
-                {**target, "markdown": text},
-                {"Authorization": f"Bearer {token}"},
-            )
-            print("Sent the problems to Webex")
-        except (urllib.error.URLError, OSError) as error:
-            print(f"Cannot send to Webex: {error}", file=sys.stderr)
-
-
-def run(es: Elasticsearch, config: dict) -> list[str]:
-    problems = []
+def run(es: Elasticsearch, config: dict) -> Problems:
+    problems: Problems = {}
     ensure_repository(es, config, problems)
     ensure_policy(
         es,
@@ -211,16 +186,101 @@ def run(es: Elasticsearch, config: dict) -> list[str]:
         ensure_policy(
             es, "_ilm/policy", name, config["ilmPolicies"]["body"], ILM_DEFAULTS
         )
-    return problems + check_health(es, config)
+    return problems | check_health(es, config)
 
 
-def main() -> int:
-    config = load_config()
-    es = Elasticsearch(config)
+def load_state(es: Elasticsearch) -> dict:
+    answer = es.request("GET", f"{STATE_INDEX}/_doc/{STATE_ID}")
+    return (answer or {}).get("_source", {})
+
+
+def save_state(es: Elasticsearch, state: dict) -> None:
+    if es.request("GET", STATE_INDEX) is None:
+        settings = {"index": {"number_of_shards": 1, "auto_expand_replicas": "0-1"}}
+        es.request("PUT", STATE_INDEX, {"settings": settings})
+    es.request("PUT", f"{STATE_INDEX}/_doc/{STATE_ID}", state)
+
+
+def post_to_teams(url: str, text: str) -> None:
+    card = {
+        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
+        "type": "AdaptiveCard",
+        "version": "1.4",
+        "body": [{"type": "TextBlock", "text": text, "wrap": True}],
+    }
+    attachment = {
+        "contentType": "application/vnd.microsoft.card.adaptive",
+        "content": card,
+    }
+    request = urllib.request.Request(
+        url,
+        data=json.dumps({"type": "message", "attachments": [attachment]}).encode(),
+        method="POST",
+        headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(request, timeout=30):
+        pass
+
+
+def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
+    """Send to Teams, with the webhook of the alert notifier, when the problems changed, once
+    a day while they last, and once when they are resolved."""
+    if not (config.get("notify") or {}).get("teams"):
+        return
+    path = NOTIFY_DIR / "teams-webhook"
+    url = path.read_text().strip() if path.is_file() else ""
+    if not url:
+        print("No Teams webhook in the Secret of the alert notifier: nothing sent")
+        return
+    now = time.time()
+    try:
+        state = load_state(es)
+    except Exception as error:
+        # Without the last message, send only every UNREAD_HOURS: the job runs every hour.
+        print(f"Cannot read the last message sent: {error}", file=sys.stderr)
+        if datetime.now(UTC).hour % UNREAD_HOURS:
+            print(f"Teams: sent only at hours divisible by {UNREAD_HOURS} (UTC)")
+            return
+        state = None
+    keys = sorted(problems)
+    if state is not None and keys == state.get("problems", []):
+        if not keys:
+            return
+        if now - state.get("sentAt", 0) < REMINDER_HOURS * 3600:
+            print("Teams: these problems were sent already")
+            return
+        header = "still"
+    elif state is not None and not keys:
+        header = "resolved"
+    elif not keys:
+        return
+    else:
+        header = "new"
+    source = config["source"]
+    if header == "resolved":
+        text = f"Elasticsearch backups ({source}): all problems are resolved."
+    else:
+        lines = "\n".join(f"- {problems[key]}" for key in keys)
+        prefix = "still " if header == "still" else ""
+        text = f"Elasticsearch backups ({source}), {prefix}{len(keys)} problem(s):\n{lines}"
+    try:
+        post_to_teams(url, text)
+    except (urllib.error.URLError, OSError) as error:
+        # The state is not saved: the next run sends again.
+        print(f"Cannot send to Teams: {error}", file=sys.stderr)
+        return
+    print("Sent to Teams")
+    try:
+        save_state(es, {"problems": keys, "sentAt": now})
+    except Exception as error:
+        print(f"Cannot save the last message sent: {error}", file=sys.stderr)
+
+
+def check(es: Elasticsearch, config: dict) -> Problems:
+    started = time.monotonic()
     for attempt in range(1, ATTEMPTS + 1):
         try:
-            problems = run(es, config)
-            break
+            return run(es, config)
         except (ElasticsearchError, urllib.error.URLError, OSError) as error:
             # 401: a new file-realm user reaches the Elasticsearch nodes within a minute or two.
             temporary = not isinstance(error, ElasticsearchError) or error.status in (
@@ -228,18 +288,32 @@ def main() -> int:
                 502,
                 503,
             )
-            if not temporary or attempt == ATTEMPTS:
-                problems = [f"cannot check Elasticsearch: {error}"]
-                break
+            late = time.monotonic() - started + RETRY_SECONDS > BUDGET_SECONDS
+            if not temporary or attempt == ATTEMPTS or late:
+                return {"elasticsearch": f"cannot check Elasticsearch: {error}"}
             print(
                 f"Attempt {attempt}: {error}; again in {RETRY_SECONDS} s",
                 file=sys.stderr,
             )
             time.sleep(RETRY_SECONDS)
+        except Exception as error:
+            return {"lifecycle-job": f"the job failed: {type(error).__name__}: {error}"}
+    return {}
+
+
+def main() -> int:
+    # As PID 1 the container gets no default SIGTERM handling.
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
+    config = load_config()
+    es = Elasticsearch(config)
+    problems = check(es, config)
+    for key in sorted(problems):
+        print(f"PROBLEM: {problems[key]}", file=sys.stderr)
+    try:
+        notify(es, config, problems)
+    except Exception as error:
+        print(f"Cannot send the problems: {error}", file=sys.stderr)
     if problems:
-        for problem in problems:
-            print(f"PROBLEM: {problem}", file=sys.stderr)
-        notify(config, problems)
         return 1
     print("Health: OK")
     return 0

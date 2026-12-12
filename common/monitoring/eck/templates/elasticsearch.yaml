@@ -7,16 +7,13 @@ OnRootMismatch, the kubelet changes the group of every file of every volume at e
 a node, the shared snapshot repository included.
 
 With lifecycle enabled, every nodeSet also gets the snapshot repository: path.repo in its config,
-the repository volume, and its mount on the elasticsearch container; with lifecycle.restore
-enabled, the staging volume too. Added here, so the nodeSet lists of the values, of
-common/monitoring/eck-stack.yaml and of the e2e overlay need no copy of it.
+the repository volume, and its mount on the elasticsearch container. Added here, so the nodeSet
+lists of the values, of common/monitoring/eck-stack.yaml and of the e2e overlay need no copy of
+it.
 */}}
 {{- $repositories := list }}
 {{- if $lc.enabled }}
 {{- $repositories = append $repositories (dict "name" "snapshots" "path" $lc.snapshots.path "claimName" $lc.repositoryVolume.claimName) }}
-{{- if $lc.restore.enabled }}
-{{- $repositories = append $repositories (dict "name" "snapshots-restore" "path" $lc.restore.path "claimName" $lc.restore.volume.claimName) }}
-{{- end }}
 {{- end }}
 {{- $nodeSets := list }}
 {{- range .Values.elasticsearch.nodeSets }}
@@ -61,10 +58,14 @@ common/monitoring/eck-stack.yaml and of the e2e overlay need no copy of it.
 {{- $_ := set $nodeSet "podTemplate" $podTemplate }}
 {{- $nodeSets = append $nodeSets $nodeSet }}
 {{- end }}
-{{- /* The file-realm user and role of the lifecycle and copy jobs (templates/lifecycle-user.yaml). */}}
+{{- /* The file-realm users and roles of the lifecycle and copy jobs (templates/lifecycle-user.yaml). */}}
 {{- $auth := deepCopy (.Values.elasticsearch.auth | default dict) }}
 {{- if $lc.enabled }}
-{{- $_ := set $auth "fileRealm" (append ($auth.fileRealm | default list) (dict "secretName" (printf "%s-lifecycle-user" .Release.Name))) }}
+{{- $fileRealm := append ($auth.fileRealm | default list) (dict "secretName" (printf "%s-lifecycle-user" .Release.Name)) }}
+{{- if $lc.copy.enabled }}
+{{- $fileRealm = append $fileRealm (dict "secretName" (printf "%s-snapshot-copy-user" .Release.Name)) }}
+{{- end }}
+{{- $_ := set $auth "fileRealm" $fileRealm }}
 {{- $_ := set $auth "roles" (append ($auth.roles | default list) (dict "secretName" (printf "%s-lifecycle-roles" .Release.Name))) }}
 {{- end }}
 apiVersion: elasticsearch.k8s.elastic.co/v1

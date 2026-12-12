@@ -78,12 +78,6 @@ patches:
               volume:
                 storageClassName: ceph-corbo-cephfs-retain
                 size: 1Gi
-            # The test restores from the copy through the staging volume.
-            restore:
-              enabled: true
-              volume:
-                accessModes: [ReadWriteOnce]
-                size: 1Gi
             # A CI runner disk is fuller than a production one.
             health:
               maxDiskPercent: 95

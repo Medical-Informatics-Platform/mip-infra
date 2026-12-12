@@ -1,44 +1,57 @@
 """Give the copy job a view of the snapshot repository that does not change during the copy.
 
-Runs as the sidecar container `view` of the CronJob <release>-snapshot-copy. Elastic supports
-two ways to back up a repository: copy an atomic filesystem snapshot of it, or stop all writes
-to it during the copy. Modes (lifecycle.copy.mode):
+Runs as the sidecar container `view` of the CronJob <release>-snapshot-copy, and logs in to
+Elasticsearch as eck-snapshot-copy, which can only read and write the repository settings.
+
+Elastic supports two ways to back up a repository: copy an atomic filesystem snapshot of it, or
+stop all writes to it during the copy. Modes (lifecycle.copy.mode):
 
 - snapshot: a VolumeSnapshot of the repository volume. On CephFS it appears read-only under
-  .snap in the mounted volume, and the copy reads it from there. Elasticsearch is not touched.
-  Needs a VolumeSnapshotClass for CephFS and the Role in
+  .snap in the mounted volume, and the copy reads it from there. The repository is read-only
+  only while the VolumeSnapshot is taken, so that it holds no half-written file. Needs a
+  VolumeSnapshotClass for CephFS and the Role in
   base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml.
-- readonly: the repository is registered read-only during the copy, as Elastic recommends.
-  Snapshots and deletions that start during the copy fail. The setting leaseSetting records
-  until when: if this container is killed, the lifecycle job makes the repository writable
-  again after that time.
+- readonly: the repository is read-only during the whole copy, as Elastic recommends.
+  Snapshots and deletions that start during the copy fail.
 - auto: snapshot when the cluster can take one, otherwise readonly.
+
+The repository is made read-only under a lease in its settings (es_client.py): the Job that
+holds it and until when. A retry pod of the same Job takes the lease over. If this container
+is killed, the lifecycle job makes the repository writable after the lease.
 
 The view is written to /run/copy/view.json, {"mode", "path"} or {"error"}. The copy container
 starts after that file exists (startup probe). On SIGTERM, sent when the copy container has
-ended or the job deadline has passed, the view is released.
+ended or the job deadline has passed, the view is closed.
 """
 
 import json
 import os
 import signal
-import ssl
 import sys
-import threading
 import time
 import urllib.error
 import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
-from es_client import Elasticsearch, ElasticsearchError, load_config
+from es_client import (
+    Elasticsearch,
+    ElasticsearchError,
+    load_config,
+    read_lease,
+    tls_context,
+    with_lease,
+    without_lease,
+)
 
 VIEW_FILE = Path("/run/copy/view.json")
 REPOSITORY_MOUNT = Path("/repository")
 SNAP_DIR = REPOSITORY_MOUNT / ".snap"
 ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
 KUBERNETES = "https://kubernetes.default.svc"
-STOP = threading.Event()
+# Within the termination grace period of the pod (120 s).
+WRITABLE_SECONDS = 90
+stopping = False
 
 
 class Unavailable(Exception):
@@ -49,20 +62,35 @@ class Stopped(Exception):
     pass
 
 
+def on_sigterm(*_) -> None:
+    # Only set a flag: the waits below look at it every second.
+    global stopping
+    stopping = True
+
+
 def pause(seconds: float) -> None:
-    if STOP.wait(seconds):
-        raise Stopped()
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if stopping:
+            raise Stopped()
+        time.sleep(min(1.0, end - time.monotonic()))
+
+
+def holder() -> str:
+    """The uid of the Job: the same for its retry pods."""
+    return os.environ.get("JOB_UID") or os.environ.get("HOSTNAME", "unknown")
 
 
 class Kubernetes:
     def __init__(self):
         self.token = (ACCOUNT_DIR / "token").read_text().strip()
         self.namespace = (ACCOUNT_DIR / "namespace").read_text().strip()
-        self.context = ssl.create_default_context(cafile=str(ACCOUNT_DIR / "ca.crt"))
+        self.context = tls_context(ACCOUNT_DIR / "ca.crt", strict=False)
 
     def request(
         self, method: str, path: str, body: dict | None = None
     ) -> tuple[int, dict]:
+        """Any error other than an HTTP status means that the API cannot be used."""
         request = urllib.request.Request(
             KUBERNETES + path,
             data=json.dumps(body).encode() if body is not None else None,
@@ -79,6 +107,104 @@ class Kubernetes:
                 return answer.status, json.loads(answer.read() or b"{}")
         except urllib.error.HTTPError as error:
             return error.code, {"message": error.read().decode(errors="replace")[:500]}
+        except (urllib.error.URLError, OSError, ValueError) as error:
+            raise Unavailable(
+                f"the Kubernetes API cannot be reached: {error}"
+            ) from None
+
+
+def make_read_only(es: Elasticsearch, config: dict) -> None:
+    name = config["repository"]["name"]
+    copy = config["copy"]
+    deadline = time.monotonic() + copy["readOnlyTimeoutMinutes"] * 60
+    while True:
+        answer = es.request("GET", f"_snapshot/{name}")
+        if not answer:
+            raise RuntimeError(
+                f"the repository {name} is not registered: run the lifecycle job"
+            )
+        current = answer[name]
+        lease = read_lease(current["settings"])
+        now = datetime.now(UTC)
+        if lease.readonly:
+            if lease.until is None:
+                raise RuntimeError(
+                    f"the repository {name} is read-only, not by the copy job"
+                )
+            if lease.until > now and lease.holder != holder():
+                raise RuntimeError(
+                    f"the copy Job {lease.holder} holds the repository until {lease.until}"
+                )
+        until = now + timedelta(minutes=copy["leaseMinutes"])
+        settings = with_lease(without_lease(current["settings"]), holder(), until)
+        try:
+            # verify=false: a read-only repository is not written to.
+            es.request(
+                "PUT",
+                f"_snapshot/{name}?verify=false",
+                {"type": current["type"], "settings": settings},
+            )
+            print(f"The repository {name} is read-only, at the latest until {until}")
+            return
+        except ElasticsearchError as error:
+            # 409: a snapshot, deletion or restore uses the repository.
+            if error.status != 409 or time.monotonic() > deadline:
+                raise
+            print("A snapshot or deletion is running: waiting")
+            pause(15)
+
+
+def make_writable(config: dict) -> None:
+    """Retries for WRITABLE_SECONDS. A lease of another Job is left alone."""
+    name = config["repository"]["name"]
+    end = time.monotonic() + WRITABLE_SECONDS
+    attempt = 0
+    while True:
+        attempt += 1
+        try:
+            es = Elasticsearch(config, config["copy"]["user"])
+            current = es.request("GET", f"_snapshot/{name}")[name]
+            lease = read_lease(current["settings"])
+            if not lease.readonly:
+                print(f"The repository {name} is writable")
+                return
+            if lease.holder != holder():
+                print(f"The copy Job {lease.holder} holds the repository: left as is")
+                return
+            settings = without_lease(current["settings"])
+            es.request(
+                "PUT",
+                f"_snapshot/{name}",
+                {"type": current["type"], "settings": settings},
+            )
+            print(f"The repository {name} is writable again")
+            return
+        except Exception as error:
+            print(
+                f"Attempt {attempt} to make {name} writable: {error}", file=sys.stderr
+            )
+        if time.monotonic() + 5 > end:
+            print(
+                "The lifecycle job makes the repository writable when the lease ends",
+                file=sys.stderr,
+            )
+            return
+        time.sleep(5)
+
+
+def delete_old_snapshots(
+    kube: Kubernetes, base: str, items: list, config: dict
+) -> None:
+    """Delete VolumeSnapshots left by killed runs: those older than a run can last. Younger
+    ones may belong to a run that still reads them."""
+    limit = datetime.now(UTC) - timedelta(minutes=config["copy"]["leaseMinutes"])
+    for item in items:
+        created = datetime.fromisoformat(item["metadata"]["creationTimestamp"])
+        if created < limit:
+            kube.request("DELETE", f"{base}/{item['metadata']['name']}")
+            print(
+                f"Deleted the VolumeSnapshot {item['metadata']['name']} of an old run"
+            )
 
 
 def take_volume_snapshot(config: dict) -> dict:
@@ -109,12 +235,7 @@ def take_volume_snapshot(config: dict) -> dict:
         raise Unavailable(
             f"listing VolumeSnapshots answered {status}: {answer['message']}"
         )
-    for item in answer["items"]:
-        # Left by a run that was killed.
-        kube.request("DELETE", f"{base}/{item['metadata']['name']}")
-        print(
-            f"Deleted the VolumeSnapshot {item['metadata']['name']} of an earlier run"
-        )
+    delete_old_snapshots(kube, base, answer["items"], config)
 
     name = f"{copy['claimName']}-{time.strftime('%Y%m%d-%H%M%S', time.gmtime())}"
     spec = {"source": {"persistentVolumeClaimName": copy["claimName"]}}
@@ -126,13 +247,18 @@ def take_volume_snapshot(config: dict) -> dict:
         "metadata": {"name": name, "labels": copy["labels"]},
         "spec": spec,
     }
-    status, answer = kube.request("POST", base, body)
-    if status not in (200, 201):
-        raise Unavailable(
-            f"creating a VolumeSnapshot answered {status}: {answer['message']}"
-        )
+    # No snapshot or deletion may write while the VolumeSnapshot is taken: the copy is
+    # incremental and would keep a half-written file.
+    make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
+    created = False
     try:
-        deadline = time.time() + copy["snapshotTimeoutMinutes"] * 60
+        status, answer = kube.request("POST", base, body)
+        if status not in (200, 201):
+            raise Unavailable(
+                f"creating a VolumeSnapshot answered {status}: {answer['message']}"
+            )
+        created = True
+        deadline = time.monotonic() + copy["snapshotTimeoutMinutes"] * 60
         while True:
             status, answer = kube.request("GET", f"{base}/{name}")
             state = answer.get("status") or {}
@@ -142,15 +268,15 @@ def take_volume_snapshot(config: dict) -> dict:
                 raise Unavailable(
                     f"VolumeSnapshot {name}: {state['error'].get('message')}"
                 )
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise Unavailable(
                     f"VolumeSnapshot {name} is not ready after the timeout"
                 )
             pause(5)
         # The CephFS snapshot of the volume appears in .snap as _<name>_<inode>.
-        deadline = time.time() + 60
+        deadline = time.monotonic() + 60
         while not (new := set(os.listdir(SNAP_DIR)) - before):
-            if time.time() > deadline:
+            if time.monotonic() > deadline:
                 raise Unavailable(
                     f"VolumeSnapshot {name} does not appear in {SNAP_DIR}"
                 )
@@ -161,85 +287,16 @@ def take_volume_snapshot(config: dict) -> dict:
         if not path.is_dir():
             raise Unavailable(f"{path} does not exist")
     except BaseException:
-        kube.request("DELETE", f"{base}/{name}")
+        if created:
+            try:
+                kube.request("DELETE", f"{base}/{name}")
+            except Unavailable:
+                pass
         raise
+    finally:
+        make_writable(config)
     print(f"Copy from the VolumeSnapshot {name}, seen at {path}")
     return {"mode": "snapshot", "path": str(path), "volumeSnapshot": name, "base": base}
-
-
-def make_read_only(config: dict) -> dict:
-    es = Elasticsearch(config)
-    name = config["repository"]["name"]
-    lease_setting = config["leaseSetting"]
-    copy = config["copy"]
-    until = datetime.now(UTC) + timedelta(minutes=copy["leaseMinutes"])
-    deadline = time.time() + copy["readOnlyTimeoutMinutes"] * 60
-    while True:
-        answer = es.request("GET", f"_snapshot/{name}")
-        if not answer:
-            raise RuntimeError(
-                f"the repository {name} is not registered: run the lifecycle job"
-            )
-        current = answer[name]
-        settings = dict(current["settings"])
-        if settings.get("readonly") == "true":
-            lease = settings.get(lease_setting)
-            if lease is None:
-                raise RuntimeError(
-                    f"the repository {name} is read-only, not by the copy job"
-                )
-            if datetime.fromisoformat(lease) > datetime.now(UTC):
-                raise RuntimeError(f"another copy holds the repository until {lease}")
-        settings.update(
-            {"readonly": True, lease_setting: until.isoformat(timespec="seconds")}
-        )
-        try:
-            # verify=false: a read-only repository is not written to.
-            es.request(
-                "PUT",
-                f"_snapshot/{name}?verify=false",
-                {"type": current["type"], "settings": settings},
-            )
-            break
-        except ElasticsearchError as error:
-            # Elasticsearch refuses while a snapshot, deletion or restore uses the repository.
-            if "currently used" not in error.answer or time.time() > deadline:
-                raise
-            print("A snapshot or deletion is running: waiting")
-            pause(15)
-    print(
-        f"The repository {name} is read-only until the copy ends, at the latest {until}"
-    )
-    return {"mode": "readonly", "path": str(REPOSITORY_MOUNT / name)}
-
-
-def make_writable(config: dict) -> None:
-    name = config["repository"]["name"]
-    for attempt in range(1, 6):
-        try:
-            es = Elasticsearch(config)
-            current = es.request("GET", f"_snapshot/{name}")[name]
-            settings = {
-                key: value
-                for key, value in current["settings"].items()
-                if key not in ("readonly", config["leaseSetting"])
-            }
-            es.request(
-                "PUT",
-                f"_snapshot/{name}",
-                {"type": current["type"], "settings": settings},
-            )
-            print(f"The repository {name} is writable again")
-            return
-        except (ElasticsearchError, urllib.error.URLError, OSError) as error:
-            print(
-                f"Attempt {attempt} to make {name} writable: {error}", file=sys.stderr
-            )
-            time.sleep(5)
-    print(
-        "The lifecycle job makes the repository writable when the lease ends",
-        file=sys.stderr,
-    )
 
 
 def open_view(config: dict) -> dict:
@@ -252,26 +309,46 @@ def open_view(config: dict) -> dict:
                 if mode == "snapshot":
                     return {"error": f"no CephFS snapshot: {error}"}
                 print(
-                    f"No CephFS snapshot ({error}): the repository is read-only during the copy"
+                    f"No CephFS snapshot ({error}): the repository is read-only"
+                    " during the copy"
                 )
-        return make_read_only(config)
-    except (ElasticsearchError, RuntimeError, urllib.error.URLError, OSError) as error:
-        return {"error": str(error)}
+        make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
+        return {
+            "mode": "readonly",
+            "path": str(REPOSITORY_MOUNT / config["repository"]["name"]),
+        }
+    except Stopped:
+        raise
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"}
 
 
 def release(config: dict, view: dict) -> None:
-    if view.get("mode") == "snapshot":
-        status, answer = Kubernetes().request(
-            "DELETE", f"{view['base']}/{view['volumeSnapshot']}"
-        )
-        print(f"Deleted the VolumeSnapshot {view['volumeSnapshot']}: {status}")
-    elif view.get("mode") == "readonly":
-        make_writable(config)
+    try:
+        if view.get("mode") == "snapshot":
+            status, _ = Kubernetes().request(
+                "DELETE", f"{view['base']}/{view['volumeSnapshot']}"
+            )
+            print(f"Deleted the VolumeSnapshot {view['volumeSnapshot']}: {status}")
+        elif view.get("mode") == "readonly":
+            make_writable(config)
+    except Exception as error:
+        print(f"Cannot release the view: {error}", file=sys.stderr)
+
+
+def write_view(view: dict) -> None:
+    partial = VIEW_FILE.with_suffix(".part")
+    partial.write_text(json.dumps(view))
+    os.replace(partial, VIEW_FILE)
 
 
 def main() -> int:
-    signal.signal(signal.SIGTERM, lambda *_: STOP.set())
-    config = load_config()
+    signal.signal(signal.SIGTERM, on_sigterm)
+    try:
+        config = load_config()
+    except Exception as error:
+        write_view({"error": f"cannot read the settings: {error}"})
+        raise
     if VIEW_FILE.exists():
         # This container restarted: the view is open already.
         view = json.loads(VIEW_FILE.read_text())
@@ -279,13 +356,13 @@ def main() -> int:
         try:
             view = open_view(config)
         except Stopped:
+            make_writable(config)
             return 1
-        partial = VIEW_FILE.with_suffix(".part")
-        partial.write_text(json.dumps(view))
-        os.replace(partial, VIEW_FILE)
+        write_view(view)
         if "error" in view:
             print(f"No view of the repository: {view['error']}", file=sys.stderr)
-    STOP.wait()
+    while not stopping:
+        time.sleep(1)
     release(config, view)
     return 0
 

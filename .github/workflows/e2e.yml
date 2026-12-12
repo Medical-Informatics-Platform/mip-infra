@@ -24,7 +24,7 @@ on:
       - common/security/**
       - common/submariner/**
       - base/mip-infrastructure/rbac/haproxy-public-rbac.yaml
-      - base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+      - base/mip-infrastructure/rbac/eck-snapshot-*.yaml
       - base/mip-infrastructure/notebook-operator/**
       - common/notebook-operator/**
       - projects/templates/**

@@ -5,11 +5,11 @@
 {{- $hardened := dict "allowPrivilegeEscalation" false "readOnlyRootFilesystem" true "capabilities" (dict "drop" (list "ALL")) }}
 # Copies the snapshot repository to a volume that Elasticsearch never mounts.
 # - The sidecar `view` (files/snapshot_view.py) opens a view of the repository that does not
-#   change during the copy, and releases it when the copy has ended. It has the Elasticsearch
-#   credentials of the lifecycle user and a Kubernetes token, and does not mount the copy.
-# - The container `copy` (files/snapshot_copy.py) copies from that view. It has no credential,
-#   no token and uses no network.
-# The sidecar is a native sidecar (init container with restartPolicy Always, Kubernetes 1.29+).
+#   change during the copy, and closes it when the copy has ended. It logs in as
+#   eck-snapshot-copy, has a Kubernetes token, and does not mount the copy.
+# - The container `copy` (files/snapshot_copy.py) copies from that view. It has no credentials
+#   and no token, and uses no network.
+# `view` is a native sidecar: an init container with restartPolicy Always (Kubernetes 1.29+).
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -23,14 +23,15 @@ metadata:
       and only the sidecar calls Elasticsearch and the Kubernetes API
 spec:
   schedule: {{ $cp.schedule | quote }}
+  timeZone: {{ $lc.timeZone | quote }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 2
-      # A stuck run would block every later one (Forbid). The sidecar gets SIGTERM and releases
-      # the view; the next run continues the copy.
+      # A stuck run would block every later one (Forbid). At the deadline the sidecar gets
+      # SIGTERM and closes the view; the next run continues the copy.
       activeDeadlineSeconds: {{ mul (int $cp.deadlineHours) 3600 }}
       template:
         metadata:
@@ -61,6 +62,11 @@ spec:
               imagePullPolicy: IfNotPresent
               command: [python, /etc/lifecycle/snapshot_view.py]
               env:
+                # The holder of the read-only lease: the same for the retry pods of a Job.
+                - name: JOB_UID
+                  valueFrom:
+                    fieldRef:
+                      fieldPath: metadata.labels['batch.kubernetes.io/controller-uid']
                 - name: PYTHONDONTWRITEBYTECODE
                   value: '1'
               # The copy container starts when the view is open, or has failed to open.
@@ -146,7 +152,7 @@ spec:
                     path: snapshot_copy.py
             - name: es-user
               secret:
-                secretName: {{ .Release.Name }}-lifecycle-user
+                secretName: {{ .Release.Name }}-snapshot-copy-user
                 defaultMode: 0444
                 items:
                   - key: password

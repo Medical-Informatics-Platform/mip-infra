@@ -1,13 +1,13 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
 {{- $lc := .Values.lifecycle }}
 {{- $esNs := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
-{{- $notify := and .Values.alertNotifier.enabled $lc.health.notify }}
-{{- $webex := .Values.alertNotifier.webex | default dict }}
+{{- $teams := .Values.alertNotifier.teams | default dict }}
+{{- $notify := and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false) }}
 # Writes the snapshot repository, the snapshot policy and the ILM policies of the Beats, and
-# checks that backups work (files/lifecycle.py). It gets no Kubernetes token. It uses the
-# file-realm user of templates/lifecycle-user.yaml; the password is mounted as a file. With the
-# alert notifier enabled, it also mounts the Teams and Webex keys of its Secret, not the
-# Elasticsearch password there.
+# checks that backups work (files/lifecycle.py). It has no Kubernetes token. It logs in as
+# eck-lifecycle (templates/lifecycle-user.yaml), with the password mounted as a file. With the
+# alert notifier and Teams on, it also mounts the Teams webhook of the notifier Secret, not the
+# Elasticsearch password in it.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -18,16 +18,16 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
   annotations:
     checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
-      and only calls the Elasticsearch HTTP service, and Teams or Webex when configured
+      and only calls the Elasticsearch HTTP service, and Teams when configured
 spec:
   schedule: {{ $lc.schedule | quote }}
+  timeZone: {{ $lc.timeZone | quote }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
-      # One attempt per run: the script retries a temporary error itself, and every failed
-      # attempt would send the problems again.
+      # One attempt per run: the script retries a temporary error itself.
       backoffLimit: 0
       activeDeadlineSeconds: 600
       template:
@@ -105,16 +105,10 @@ spec:
               secret:
                 secretName: {{ include "eck-stack.alertNotifier.secretName" . }}
                 defaultMode: 0444
-                # A key that the Secret does not have is left out.
+                # Without the Secret or the key, nothing is sent.
                 optional: true
                 items:
                   - key: teams-webhook
                     path: teams-webhook
-                  - key: {{ $webex.tokenKey | default "webexBotToken" }}
-                    path: webex-token
-                  {{- if $webex.roomIdKey }}
-                  - key: {{ $webex.roomIdKey }}
-                    path: webex-room
-                  {{- end }}
             {{- end }}
 {{- end }}

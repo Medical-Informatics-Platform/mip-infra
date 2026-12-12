@@ -1,29 +1,11 @@
-{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.restore.enabled }}
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.copy.enabled }}
 {{- $lc := .Values.lifecycle }}
-{{- $rs := $lc.restore }}
 {{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
-# Staging volume to restore from the copy (README, "Restore from the copy"). Every Elasticsearch
-# node mounts it (templates/elasticsearch.yaml). It holds a copy of the copy only during a
-# restore: turning lifecycle.restore off deletes it.
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata:
-  name: {{ $rs.volume.claimName }}
-  namespace: {{ $ns }}
-  labels:
-    app.kubernetes.io/name: elasticsearch-snapshots-restore
-    app.kubernetes.io/instance: {{ .Release.Name }}
-spec:
-  accessModes:
-{{ toYaml $rs.volume.accessModes | indent 4 }}
-  storageClassName: {{ $rs.volume.storageClassName | quote }}
-  resources:
-    requests:
-      storage: {{ $rs.volume.size | quote }}
----
-# Copies the copy to the staging volume. Suspended: start it by hand with
-# kubectl create job --from=cronjob/{{ .Release.Name }}-snapshot-stage. The copy is mounted
-# read-only. No credential, no token, no network.
+# For a restore from the copy (README, "Restore from the copy"). Suspended: start it by hand with
+# kubectl create job --from=cronjob/{{ .Release.Name }}-snapshot-stage. ACTION list prints the
+# generations in the copy, stage copies a lineage of the copy to the directory
+# {{ $lc.copy.stagingDirectory }} on the repository volume, clear deletes that directory
+# (files/snapshot_copy.py). The copy is mounted read-only. No credential, no token, no network.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -35,9 +17,12 @@ metadata:
   annotations:
     checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
       and uses no network
+    checkov.io/skip2: CKV_K8S_40=runs as the Elasticsearch user (1000), so that the files are
+      readable by Elasticsearch and fsGroup does not change the group of the repository volume
 spec:
   suspend: true
   schedule: 0 0 1 1 *
+  timeZone: {{ $lc.timeZone | quote }}
   concurrencyPolicy: Forbid
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 1
@@ -56,9 +41,10 @@ spec:
           enableServiceLinks: false
           securityContext:
             runAsNonRoot: true
-            runAsUser: 65534
-            runAsGroup: 65534
-            fsGroup: 65534
+            # The Elasticsearch user and the fsGroup that ECK gives the Elasticsearch pods.
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
             fsGroupChangePolicy: OnRootMismatch
             seccompProfile:
               type: RuntimeDefault
@@ -66,10 +52,18 @@ spec:
             - name: stage
               image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
               imagePullPolicy: IfNotPresent
-              command: [python, /etc/lifecycle/snapshot_copy.py, stage]
+              command: [python, /etc/lifecycle/snapshot_copy.py, staging]
               env:
                 - name: REPOSITORY
                   value: {{ $lc.snapshots.repository | quote }}
+                - name: STAGING_DIRECTORY
+                  value: {{ $lc.copy.stagingDirectory | quote }}
+                # list, stage or clear.
+                - name: ACTION
+                  value: stage
+                # Empty: the lineage the copy job writes to now.
+                - name: LINEAGE
+                  value: ''
                 # Set to an index-N number to restore the snapshots that generation lists.
                 - name: MAX_GENERATION
                   value: ''
@@ -91,8 +85,8 @@ spec:
                 - name: copy
                   mountPath: /copy
                   readOnly: true
-                - name: restore
-                  mountPath: /restore
+                - name: repository
+                  mountPath: /repository
                 - name: tmp
                   mountPath: /tmp
           volumes:
@@ -106,9 +100,9 @@ spec:
               persistentVolumeClaim:
                 claimName: {{ $lc.copy.volume.claimName }}
                 readOnly: true
-            - name: restore
+            - name: repository
               persistentVolumeClaim:
-                claimName: {{ $rs.volume.claimName }}
+                claimName: {{ $lc.repositoryVolume.claimName }}
             - name: tmp
               emptyDir:
                 sizeLimit: 64Mi

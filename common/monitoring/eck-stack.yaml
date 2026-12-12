@@ -55,11 +55,15 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: elastic-system
-  # The chart generates the password of the lifecycle user at each render: keep the one
+  # The chart generates the passwords of the lifecycle users at each render: keep the ones
   # created at the first sync (RespectIgnoreDifferences below).
   ignoreDifferences:
     - kind: Secret
       name: eck-lifecycle-user
+      namespace: elastic-system
+      jsonPointers: [/data/password]
+    - kind: Secret
+      name: eck-snapshot-copy-user
       namespace: elastic-system
       jsonPointers: [/data/password]
   syncPolicy:

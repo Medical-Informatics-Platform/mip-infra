@@ -1,8 +1,8 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
 {{- $vol := .Values.lifecycle.repositoryVolume }}
 # Snapshot repository of Elasticsearch, mounted on every node (templates/elasticsearch.yaml).
-# Holds the only copy of data older than lifecycle.onlineDays: never deleted by Helm or by an
-# Argo CD prune.
+# It holds the only copy of data older than lifecycle.onlineDays. Helm and Argo CD never delete
+# it; base/mip-infrastructure/rbac/eck-snapshot-admission.yaml refuses a delete by hand.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -17,7 +17,9 @@ metadata:
 spec:
   accessModes:
 {{ toYaml $vol.accessModes | indent 4 }}
-  storageClassName: {{ $vol.storageClassName | quote }}
+  {{- with $vol.storageClassName }}
+  storageClassName: {{ . | quote }}
+  {{- end }}
   resources:
     requests:
       storage: {{ $vol.size | quote }}
