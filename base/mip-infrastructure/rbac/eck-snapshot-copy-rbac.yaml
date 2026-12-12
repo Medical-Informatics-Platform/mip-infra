@@ -60,7 +60,8 @@ spec:
     - name: labelled
       expression: >-
         has(variables.snapshot.metadata.labels) &&
-        variables.snapshot.metadata.labels.exists(key, key == 'app.kubernetes.io/name') &&
+        variables.snapshot.metadata.labels.exists(key, key == 'app.kubernetes.io/name')
+        &&
         variables.snapshot.metadata.labels['app.kubernetes.io/name'] == 'eck-snapshot-copy'
   validations:
     - expression: variables.labelled
