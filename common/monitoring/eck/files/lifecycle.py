@@ -37,6 +37,9 @@ NOTIFY_DIR = Path("/etc/notify")
 STATE_INDEX = "eck-lifecycle-state"
 STATE_ID = "notify"
 REMINDER_HOURS = 24
+# A lease longer than this, or than the lease of the copy job if that is longer, is not from a
+# copy job.
+MAX_LEASE_HOURS = 48
 # When the last message sent cannot be read, as when Elasticsearch is down.
 UNREAD_HOURS = 6
 # Fields that Elasticsearch adds itself: to the delete action of an ILM policy, and to a
@@ -66,12 +69,23 @@ def ensure_repository(es: Elasticsearch, config: dict, problems: Problems) -> No
                     f"the repository {name} is read-only, and not by the copy job"
                 )
                 return
-            if lease.until > now + timedelta(minutes=config["copy"]["leaseMinutes"]):
-                # Longer than a copy job can run: not set by it. Snapshots would stop.
+            lease_minutes = config["copy"]["leaseMinutes"]
+            if lease.until > now + timedelta(
+                minutes=max(MAX_LEASE_HOURS * 60, lease_minutes)
+            ):
+                # Longer than any copy job can run: not set by one. Snapshots would stop.
                 problems["repository-lease"] = (
                     f"the repository {name} was read-only until {lease.until},"
-                    " longer than a copy can run"
+                    " longer than any copy can run: made writable"
                 )
+            elif lease.until > now + timedelta(minutes=lease_minutes):
+                # Longer than the deadline now, but a copy started with a longer deadline can
+                # still run: leave it until the lease is over.
+                problems["repository-lease"] = (
+                    f"the repository {name} is read-only until {lease.until},"
+                    " longer than the copy deadline"
+                )
+                return
             elif lease.until > now:
                 print(
                     f"OK: the repository {name} is read-only for the copy Job"

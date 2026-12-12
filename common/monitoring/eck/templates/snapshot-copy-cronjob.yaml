@@ -6,7 +6,7 @@
 # Copies the snapshot repository to a volume that Elasticsearch never mounts.
 # - The sidecar `view` (files/snapshot_view.py) opens a view of the repository that does not
 #   change during the copy, and closes it when the copy has ended. It logs in as
-#   eck-snapshot-copy, has a Kubernetes token, and does not mount the copy.
+#   eck-snapshot-copy and has a Kubernetes token. It mounts the copy read-only, only to lock it.
 # - The container `copy` (files/snapshot_copy.py) copies from that view. It has no credentials
 #   and no token, and uses no network.
 # `view` is a native sidecar: an init container with restartPolicy Always (Kubernetes 1.29+).
@@ -96,6 +96,10 @@ spec:
                   readOnly: true
                 - name: repository
                   mountPath: /repository
+                  readOnly: true
+                # Read-only, only to lock it: one copy or stage job at a time.
+                - name: copy
+                  mountPath: /copy
                   readOnly: true
                 - name: run
                   mountPath: /run/copy

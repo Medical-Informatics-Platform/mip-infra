@@ -238,13 +238,22 @@ The repository volume holds the only copy of older data in Elasticsearch. Helm a
 
 The admission policy in [`eck-snapshot-admission.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-admission.yaml) refuses every delete of the claims `elasticsearch-snapshots` and `elasticsearch-snapshots-copy`. Without it, a deleted claim stays until the pods that mount it stop. Then Argo CD creates it again at once, with a new, empty volume, and Elasticsearch starts a new repository. To delete a claim on purpose, delete the binding `eck-snapshot-claims` first.
 
-If a claim was deleted anyway, the old volume stays, Released. The copy keeps the snapshots of the old repository in its lineage: restore them as in [Restore from the copy](#restore-from-the-copy), with `LINEAGE` set. To bind the old volume to the claim again, Argo CD must not create the claim meanwhile. Automated sync of `eck-stack` is turned on again by its parent Application `common-monitoring`, and that one by the ApplicationSet `mip-infrastructure`: an Argo CD administrator must pause all three first. Then:
+If a claim was deleted anyway, the old volume stays, Released. The copy keeps the snapshots of the old repository in its lineage: restore them as in [Restore from the copy](#restore-from-the-copy), with `LINEAGE` set.
 
-```bash
-kubectl get pv | grep elasticsearch-snapshots          # the old volume is Released
-kubectl patch pv <volume> --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
-# Delete the new claim, create it with spec.volumeName: <volume>, then turn sync on again.
-```
+To bind the old volume to the claim again (Elasticsearch is down meanwhile):
+
+1. An Argo CD administrator pauses automated sync of `eck-stack`, of its parent Application `common-monitoring`, and of the ApplicationSet `mip-infrastructure`, which turn it on again for each other.
+2. Delete the binding `eck-snapshot-claims`, then the new claim. The claim stays Terminating until no pod uses it: delete the Elasticsearch pods, and for the copy claim the copy and stage jobs. The pods cannot start again while the claim is being deleted.
+3. Make the old volume available, and create the claim again bound to it. The pods then start with the old volume.
+
+   ```bash
+   kubectl get pv | grep elasticsearch-snapshots          # the old volume is Released
+   kubectl patch pv <volume> --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+   # Create the claim as the chart renders it, with spec.volumeName: <volume>.
+   kubectl -n elastic-system get pvc <claim>              # Bound to <volume>
+   ```
+
+4. Apply `eck-snapshot-admission.yaml` again, and turn automated sync on again.
 
 ### Commands
 
@@ -290,7 +299,7 @@ The restored indices need free disk space in Elasticsearch, about as much as the
 
 Elasticsearch can change and delete everything in its repository, and so can anyone with the `elastic` password. The copy is out of their reach: it is on its own volume, and only the copy and stage CronJobs mount it. The pod of the copy job has two containers:
 
-- `view` (`files/snapshot_view.py`), a sidecar, opens a view of the repository that does not change during the copy, and closes it after the copy. It logs in as `eck-snapshot-copy` and has a Kubernetes token. It does not mount the copy.
+- `view` (`files/snapshot_view.py`), a sidecar, opens a view of the repository that does not change during the copy, and closes it after the copy. It logs in as `eck-snapshot-copy` and has a Kubernetes token. It mounts the copy read-only, only to lock it.
 - `copy` (`files/snapshot_copy.py`) copies from that view. It has no credentials and no token, and uses no network.
 
 Elastic supports two ways to back up a repository: copy an atomic snapshot of its file system, or stop all writes to it during the copy. A copy made while Elasticsearch writes may not be restorable. `lifecycle.copy.mode` chooses:
@@ -303,13 +312,13 @@ Elastic supports two ways to back up a repository: copy an atomic snapshot of it
 
 `snapshot` needs a VolumeSnapshotClass for the CephFS driver (the default class, or `lifecycle.copy.volumeSnapshotClassName`) and the Role in [`eck-snapshot-copy-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml), applied by hand. Check with `kubectl get volumesnapshotclasses`.
 
-Before it makes the repository read-only, the sidecar waits until no snapshot or deletion runs. The repository settings then hold a lease: the Job that holds it (`eck_copy_lease_holder`) and until when (`eck_copy_lease_until`: the job deadline of 12 hours, plus 10 minutes). A retry pod of the same Job takes the lease over; another Job stops. If the sidecar is killed before it ends the read-only state, the lifecycle job ends it when the lease is over. A read-only repository without a lease, or with a longer one, is a problem in the health checks.
+First the sidecar locks the copy volume: one copy or stage job at a time. A second job stops before it touches the repository. Before it makes the repository read-only, the sidecar waits until no snapshot or deletion runs. The repository settings then hold a lease: the Job that holds it (`eck_copy_lease_holder`) and until when (`eck_copy_lease_until`: the job deadline of 12 hours, plus 10 minutes). A retry pod of the same Job takes the lease over; another Job stops. If the sidecar is killed before it ends the read-only state, the lifecycle job ends it when the lease is over. A read-only repository without a lease is a problem in the health checks. So is a lease longer than the copy deadline: the lifecycle job leaves it until it is over, or ends it at once if it is longer than 48 hours.
 
 The copy has one directory per repository lineage, `mip-snapshots/<uuid>`, named after the uuid of the repository. In a repository only the `index-N` files have names that repeat. When the uuid changes (the repository volume was replaced or emptied), or an `index-N` has other content than in the copy (the volume was set back to an older state), the copy starts a new lineage: `<uuid>.2`, `<uuid>.3` and so on. The file `mip-snapshots/current` names the lineage in use. An old lineage stays until its files are 400 days old.
 
 Each copy run:
 
-1. Stops at once if another copy run holds the lock `mip-snapshots/.lock`.
+1. Stops at once if another copy run holds the lock `mip-snapshots/.lock`, a second guard next to the lock of the sidecar.
 2. Deletes from the current lineage the files that are older than 400 days and that the repository no longer has, and from older lineages the files older than 400 days. A file the repository still has is still needed by a snapshot there. A data file is written when its index is first snapshot, and the last snapshot that holds it normally expires 30 + 365 days later. The cleanup runs first, so a full copy volume can recover.
 3. Copies the files that the copy does not have, and never overwrites a file. A snapshot deleted or changed in the repository therefore stays in the copy, with the older `index-N` generations that list it. Data files come first and generations last, so a run stopped at the deadline leaves no generation without its files; the next run continues. Each file is synced to disk before it gets its name.
 4. Skips `index.latest`, the only file Elasticsearch rewrites, and the `tests-*` directories of a repository verification.
@@ -321,7 +330,7 @@ The copy is on the same Ceph cluster as Elasticsearch. It does not protect again
 
 ### Restore from the copy
 
-Elasticsearch never mounts the copy. For a restore, the suspended CronJob `eck-snapshot-stage` copies a lineage of the copy to the directory `restore-staging` next to the repository. Elasticsearch sees it at `/usr/share/elasticsearch/snapshots/restore-staging`, without a restart. Nothing is written to the repository or to the copy. While a copy job runs on another node, the stage pod waits: the copy volume can be mounted on one node only.
+Elasticsearch never mounts the copy. For a restore, the suspended CronJob `eck-snapshot-stage` copies a lineage of the copy to the directory `restore-staging` next to the repository. Elasticsearch sees it at `/usr/share/elasticsearch/snapshots/restore-staging`, without a restart. Nothing is written to the repository or to the copy. The stage job takes the lock of the copy volume, so it fails while a copy job runs: start it again later. A copy job that starts while the stage job runs fails the same way.
 
 The job takes its settings from the environment of its container: `ACTION` (`list`, `stage` or `clear`), `LINEAGE` (empty: the current one) and `MAX_GENERATION` (empty: all). To start it with settings:
 
@@ -347,7 +356,7 @@ stage() {  # stage <job name> NAME=VALUE...
 
    Elasticsearch reads the highest generation `index-N`. If snapshots were deleted in the repository, the newest generations no longer list them: pick the last generation from before the deletion.
 
-2. Stage the lineage up to that generation. The job checks the free space on the repository volume first; if the copy does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
+2. Stage the lineage up to that generation. The job checks that the generation exists and that the copy fits on the repository volume; if it does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
 
    ```bash
    stage stage-1 MAX_GENERATION=41

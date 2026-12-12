@@ -15,8 +15,9 @@ stop all writes to it during the copy. Modes (lifecycle.copy.mode):
   Snapshots and deletions that start during the copy fail.
 - auto: snapshot when the cluster can take one, otherwise readonly.
 
-The repository is made read-only under a lease in its settings (es_client.py): the Job that
-holds it and until when. A retry pod of the same Job takes the lease over. If this container
+Before anything else, the sidecar locks the copy volume, which it mounts read-only: one copy or
+stage job at a time. The repository is made read-only under a lease in its settings
+(es_client.py): the Job that holds it and until when. A retry pod of the same Job takes the lease over. If this container
 is killed, the lifecycle job makes the repository writable after the lease.
 
 The view is written to /run/copy/view.json, {"mode", "path"} or {"error"}. The copy container
@@ -24,6 +25,7 @@ starts after that file exists (startup probe). On SIGTERM, sent when the copy co
 ended or the job deadline has passed, the view is closed.
 """
 
+import fcntl
 import json
 import os
 import signal
@@ -45,6 +47,7 @@ from es_client import (
 )
 
 VIEW_FILE = Path("/run/copy/view.json")
+COPY_MOUNT = Path("/copy")
 REPOSITORY_MOUNT = Path("/repository")
 SNAP_DIR = REPOSITORY_MOUNT / ".snap"
 ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
@@ -336,6 +339,18 @@ def release(config: dict, view: dict) -> None:
         print(f"Cannot release the view: {error}", file=sys.stderr)
 
 
+def lock_copy_volume() -> int | None:
+    """One copy or stage job at a time on the copy volume, mounted read-only here: a lock on its
+    root directory, held until this process ends. None when another job holds it."""
+    descriptor = os.open(COPY_MOUNT, os.O_RDONLY)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        os.close(descriptor)
+        return None
+    return descriptor
+
+
 def write_view(view: dict) -> None:
     partial = VIEW_FILE.with_suffix(".part")
     partial.write_text(json.dumps(view))
@@ -349,6 +364,15 @@ def main() -> int:
     except Exception as error:
         write_view({"error": f"cannot read the settings: {error}"})
         raise
+    if lock_copy_volume() is None:
+        # Before the lease: this job must not touch the repository settings.
+        message = "another copy or stage job uses the copy volume"
+        if not VIEW_FILE.exists():
+            write_view({"error": message})
+        print(f"No view of the repository: {message}", file=sys.stderr)
+        while not stopping:
+            time.sleep(1)
+        return 1
     if VIEW_FILE.exists():
         # This container restarted: the view is open already.
         view = json.loads(VIEW_FILE.read_text())

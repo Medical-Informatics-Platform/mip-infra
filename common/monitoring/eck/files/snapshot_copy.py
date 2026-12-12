@@ -7,7 +7,8 @@ Commands:
 - staging: runs in the CronJob <release>-snapshot-stage, started by hand for a restore. ACTION
   list prints the generations in the copy and their snapshots; stage copies a lineage of the
   copy to the staging directory on the repository volume, with MAX_GENERATION set only up to
-  that index-N; clear deletes the staging directory.
+  that index-N; clear deletes the staging directory. list and stage lock the copy volume, as
+  the sidecar of a copy job does (snapshot_view.py): they fail while a copy job runs.
 
 The copy volume:
   /copy/<repository>/.lock      held by a copy run; a second run stops at once
@@ -302,6 +303,20 @@ def staging(repository: str) -> int:
             shutil.rmtree(target)
         print(f"Deleted {target}")
         return 0
+    # The same lock as the sidecar of the copy job: no copy run changes the copy meanwhile.
+    descriptor = os.open(COPY_ROOT, os.O_RDONLY)
+    try:
+        try:
+            fcntl.flock(descriptor, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("A copy job uses the copy volume: start again later", file=sys.stderr)
+            return 1
+        return stage_locked(action, base, lineage, target)
+    finally:
+        os.close(descriptor)
+
+
+def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> int:
     if lineage is None or not (base / lineage).is_dir():
         print(f"No lineage {lineage} in {base}", file=sys.stderr)
         return 1
@@ -319,6 +334,10 @@ def staging(repository: str) -> int:
 
     value = os.environ.get("MAX_GENERATION", "")
     max_generation = int(value) if value else None
+    source_files = walk(source)
+    if max_generation is not None and Path(f"index-{value}") not in source_files:
+        print(f"The copy has no index-{value} in {lineage}", file=sys.stderr)
+        return 1
     target.mkdir(exist_ok=True)
     if max_generation is not None:
         # From an earlier run with a higher MAX_GENERATION, or none.
@@ -327,7 +346,6 @@ def staging(repository: str) -> int:
             if number is not None and number > max_generation:
                 path.unlink()
                 print(f"removed {path.name} from {target}")
-    source_files = walk(source)
     todo, mismatched = files_to_copy(source_files, walk(target), max_generation)
     needed = sum(source_files[relative].st_size for relative in todo)
     free = shutil.disk_usage(target).free
