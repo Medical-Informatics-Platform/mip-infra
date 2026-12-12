@@ -7,7 +7,7 @@ This directory contains the ECK Helm chart. It targets managed RKE2 clusters whe
 Optional components (disabled by default):
 
 - Filebeat and Metricbeat DaemonSets that forward cluster logs and metrics.
-- The eck-notifier CronJob that pushes Kibana alert summaries to Microsoft Teams and Cisco Webex.
+- The eck-notifier CronJob that sends Kibana alerts to Microsoft Teams.
 
 ## Prerequisites
 
@@ -39,7 +39,7 @@ Optional components (disabled by default):
     pod-security.kubernetes.io/warn=privileged --overwrite
   ```
 
-- Secret `eck-eck-notifier-secrets` populated with Elasticsearch credentials plus Teams/Webex settings (required only if `alertNotifier.enabled=true`, see [Alert notifier configuration](#alert-notifier-configuration)).
+- Secret `eck-eck-notifier-secrets` with the Elasticsearch credentials and the Teams webhook, only with `alertNotifier.enabled=true` (see [Alert notifier configuration](#alert-notifier-configuration)).
 - When Beats are enabled, apply the manual RBAC manifest (the chart does not template Beat RBAC resources):
 
   ```bash
@@ -69,13 +69,13 @@ All knobs live in `values.yaml`. Common overrides:
 - `kibana.ingress.*` – enable ingress, set hosts/TLS, or keep using port-forward.
 - `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi). Their retention is set by `lifecycle.*`, see [Retention and backups](#retention-and-backups).
 - `lifecycle.*` – how long data stays searchable, the snapshot schedule and retention, the health checks, the snapshot repository volume and its copy.
-- `alertNotifier.*` – enable notifier mode, then change the Cron schedule, PVC behaviour, secret names/keys, or Teams/Webex delivery. Note: the notifier PVC default `storageClassName` is `ceph-corbo-cephfs`.
+- `alertNotifier.*` – turn the notifier on, and set its schedule, its state volume and its Secret. The state volume uses `ceph-corbo-cephfs` by default.
 
 The storage class of the Elasticsearch data volumes cannot change in place. To change it, or to replace full disks, delete the Elasticsearch PVCs, and usually the Elasticsearch CR, so that ECK creates new volumes.
 
 ## Alert notifier configuration
 
-The chart bundles the `alertNotifier` CronJob so Kibana alerts arrive in Microsoft Teams or Cisco Webex. Adjust the schedule, outputs, and credentials through values. A minimal override file could look like:
+The `alertNotifier` CronJob sends Kibana alerts to Microsoft Teams. Its schedule and credentials come from the values. A minimal override file:
 
 ```yaml
 # alert-notifier-values.yaml
@@ -89,12 +89,6 @@ alertNotifier:
     skipVerify: true
   teams:
     enabled: true
-  webex:
-    enabled: true
-    roomId: ""          # leave empty to pull from the secret
-    personEmail: ""
-    tokenKey: webexBotToken
-    roomIdKey: webexRoomId
   secret:
     create: false
     name: eck-eck-notifier-secrets
@@ -123,7 +117,7 @@ helm upgrade --install eck common/monitoring/eck -f alert-notifier-values.yaml \
 
 ### Secret
 
-Populate the notifier secret so the CronJob can talk to Elasticsearch and your chat tools:
+The notifier reads Elasticsearch and posts to Teams with the credentials in this Secret:
 
 ```bash
 kubectl create secret generic eck-eck-notifier-secrets \
@@ -131,12 +125,10 @@ kubectl create secret generic eck-eck-notifier-secrets \
   --from-literal=es-url=https://elasticsearch-sample-es-http.elastic-system.svc:9200 \
   --from-literal=es-user=elastic \
   --from-literal=es-pass="<elastic-password>" \
-  --from-literal=teams-webhook="https://outlook.office.com/webhook/..." \
-  --from-literal=webexBotToken="<webex-bot-token>" \
-  --from-literal=webexRoomId="Y2lzY29zcGFyazovL3VzL1JPT00v..."
+  --from-literal=teams-webhook="https://outlook.office.com/webhook/..."
 ```
 
-If you prefer direct Webex messages, leave `webexRoomId` empty and set `alertNotifier.webex.personEmail` instead. Whenever Elasticsearch rotates the `elastic` password, regenerate the secret:
+When the `elastic` password changes, create the Secret again:
 
 ```bash
 ES_PASS=$(kubectl get secret elasticsearch-sample-es-elastic-user \
@@ -149,8 +141,6 @@ kubectl create secret generic eck-eck-notifier-secrets \
   --from-literal=es-user=elastic \
   --from-literal=es-pass="$ES_PASS" \
   --from-literal=teams-webhook="https://outlook.office.com/webhook/..." \
-  --from-literal=webexBotToken="<webex-bot-token>" \
-  --from-literal=webexRoomId="Y2lzY29zcGFyazovL3VzL1JPT00v..." \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 

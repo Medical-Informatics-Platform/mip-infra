@@ -385,12 +385,6 @@ alertNotifier:
   extraEnv: []
   teams:
     enabled: true
-  webex:
-    enabled: true
-    roomId: ''
-    roomIdKey: webexRoomId
-    personEmail: ''
-    tokenKey: webexBotToken
   state:
     path: /var/lib/eck-notifier/state.json
     persistence:
@@ -409,8 +403,6 @@ alertNotifier:
       esUser: ''
       esPass: ''
       teamsWebhook: ''
-      webexBotToken: ''
-      webexRoomId: ''
   es:
     index: .internal.alerts-observability.logs.alerts-default-*
     querySize: 200
