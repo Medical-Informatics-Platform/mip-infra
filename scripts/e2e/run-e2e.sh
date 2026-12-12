@@ -354,8 +354,10 @@ profile_eck() {
   # The Role of the snapshot copy job, applied by hand in production too. kind has no
   # VolumeSnapshot API, so the job falls back to making the repository read-only.
   kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml"
-  # The admission policy that keeps the snapshot claims from being deleted, applied by hand too.
+  # The admission policy that keeps the snapshot claims from being deleted, and the RBAC of the
+  # platform health job, applied by hand too.
   kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-admission.yaml"
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml"
   kubectl apply -f "$WORKDIR/eck.yaml"
   # The kind storage classes bind a volume only when a pod uses it (WaitForFirstConsumer), and
   # only the snapshot copy job uses the copy volume, once a day. A Pending claim keeps the
@@ -549,14 +551,36 @@ MANIFEST
     || fail "cannot read the repository settings"
   if grep -q readonly <<<"$body"; then fail "the lifecycle job left the repository read-only"; fi
   echo "OK: the lifecycle job removed the added phase and made the repository writable"
+
+  step "Verify the platform health job"
+  # kind has no Submariner and no federation here: the nodes are Ready, so all is well.
+  run_job eck-platform-health "e2e-platform-health-$run" 120
+  grep -q '^Platform health: OK' <<<"$JOB_LOG" || fail "the platform health job found problems"
+  # A federation whose controller Service has no ready endpoint is down (graceMinutes is 0 here).
+  local fake_fed="e2e-federation-$run"
+  kubectl create namespace "$fake_fed"
+  kubectl label namespace "$fake_fed" mip.namespace-type=federation
+  kubectl -n "$fake_fed" create service clusterip exaflow-controller-service --tcp=5000:5000
+  retry 30 2 "no EndpointSlice for the Service of $fake_fed" \
+    kubectl -n "$fake_fed" get endpointslices -l kubernetes.io/service-name=exaflow-controller-service -o name
+  run_job eck-platform-health "e2e-platform-health-down-$run" 120 --expect-failure
+  grep -q "federation $fake_fed is down" <<<"$JOB_LOG" \
+    || fail "the platform health job did not report the federation $fake_fed"
+  echo "OK: the platform health job reports a federation that is down"
+  kubectl delete namespace "$fake_fed" --wait=false
 }
 
-# run_job <cronjob> <job> <timeout-seconds> [NAME=VALUE...] — run a job from an eck CronJob in
-# elastic-system, with the given environment of its first container, and wait for it. Sets
-# JOB_LOG to the log of its main container.
+# run_job <cronjob> <job> <timeout-seconds> [--expect-failure] [NAME=VALUE...] — run a job from
+# an eck CronJob in elastic-system, with the given environment of its first container, and wait
+# for it to complete, or to fail with --expect-failure. Sets JOB_LOG to the log of its main
+# container.
 run_job() {
-  local cronjob=$1 job=$2 timeout=$3 manifest pair
+  local cronjob=$1 job=$2 timeout=$3 manifest pair condition=complete
   shift 3
+  if [[ ${1:-} == --expect-failure ]]; then
+    condition=failed
+    shift
+  fi
   manifest=$(kubectl -n elastic-system create job --from="cronjob/$cronjob" "$job" \
     --dry-run=client -o yaml)
   for pair in "$@"; do
@@ -565,9 +589,9 @@ run_job() {
       <<<"$manifest")
   done
   kubectl -n elastic-system apply -f - <<<"$manifest"
-  if ! kubectl -n elastic-system wait --for=condition=complete "job/$job" --timeout="${timeout}s"; then
+  if ! kubectl -n elastic-system wait --for=condition="$condition" "job/$job" --timeout="${timeout}s"; then
     kubectl -n elastic-system logs "job/$job" --all-containers >&2 || true
-    fail "job $job did not complete"
+    fail "job $job did not end with $condition"
   fi
   JOB_LOG=$(kubectl -n elastic-system logs "job/$job")
   echo "$JOB_LOG"

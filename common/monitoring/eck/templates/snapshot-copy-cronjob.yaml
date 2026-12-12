@@ -146,6 +146,8 @@ spec:
                     path: config.json
                   - key: es_client.py
                     path: es_client.py
+                  - key: kube_client.py
+                    path: kube_client.py
                   - key: snapshot_view.py
                     path: snapshot_view.py
             - name: copy-script

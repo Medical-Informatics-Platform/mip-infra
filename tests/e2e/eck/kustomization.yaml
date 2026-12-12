@@ -81,3 +81,6 @@ patches:
             # A CI runner disk is fuller than a production one.
             health:
               maxDiskPercent: 95
+          # The test reports a federation that is down at once.
+          platformHealth:
+            graceMinutes: 0

@@ -24,6 +24,12 @@ Optional components (disabled by default):
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
   ```
 
+- The RBAC of the platform health job, applied after the first sync. See [Platform alerts](#platform-alerts).
+
+  ```bash
+  kubectl apply -f base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml
+  ```
+
 - Optional, to copy from a CephFS snapshot of the repository: a VolumeSnapshotClass for the CephFS driver, and the Role of the copy job. Without them the repository is read-only during the copy. See [Copy of the repository](#copy-of-the-repository).
 
   ```bash
@@ -69,6 +75,7 @@ All knobs live in `values.yaml`. Common overrides:
 - `kibana.ingress.*` – enable ingress, set hosts/TLS, or keep using port-forward.
 - `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi). Their retention is set by `lifecycle.*`, see [Retention and backups](#retention-and-backups).
 - `lifecycle.*` – how long data stays searchable, the snapshot schedule and retention, the health checks, the snapshot repository volume and its copy.
+- `platformHealth.*` – the Teams alert when a node or a federation is down.
 - `alertNotifier.*` – turn the notifier on, and set its schedule, its state volume and its Secret. The state volume uses `ceph-corbo-cephfs` by default.
 
 The storage class of the Elasticsearch data volumes cannot change in place. To change it, or to replace full disks, delete the Elasticsearch PVCs, and usually the Elasticsearch CR, so that ECK creates new volumes.
@@ -179,6 +186,25 @@ Then browse to `https://localhost:5601` (accept the self-signed cert warning) an
 ## Observability notes
 
 Filebeat autodiscovers pods via hints and forwards container logs **only** for namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver metrics cluster-wide and pod metrics only for those federation namespaces (60s period). They are disabled by default in `values.yaml` and enabled via `observability.*` in `common/monitoring/eck-stack.yaml`.
+
+## Platform alerts
+
+The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 minutes that the platform is up:
+
+| Problem | Seen as |
+| --- | --- |
+| A node is down | A node of the cluster is not Ready |
+| A federation is down | No ready endpoint of the Service `exaflow-controller-service` in a namespace with the label `mip.namespace-type=federation`. The readiness probe of the controller is `/healthcheck`, which fails when the controller cannot reach its workers, local or remote |
+| A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
+
+A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). Two cases are reported although nothing broke:
+
+- A new federation namespace whose controller is not deployed yet. It stops when the controller is ready.
+- A remote node that was shut down for good without `revoke-remote.sh`: its Submariner Endpoint stays. Remove the node as in [hybrid-federations.md](../../../docs/hybrid-federations.md#remove-a-remote-node).
+
+With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the reported problems to the Teams webhook of the alert notifier: when the set of problems changes, once a day while they last, and once when they are resolved. Its log lists them in any case, and the job fails while there are problems.
+
+The job reads only the Kubernetes API, so it also alerts when Elasticsearch is down. It keeps its state, when each problem was first seen and the last message sent, in the ConfigMap `eck-platform-health-state`. It needs the ClusterRole in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand: list nodes, namespaces, EndpointSlices and the Submariner Gateway and Endpoint objects, and write its own ConfigMap. Without it the job fails and sends nothing.
 
 ## Retention and backups
 

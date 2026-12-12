@@ -32,18 +32,16 @@ import os
 import signal
 import sys
 import time
-import urllib.error
-import urllib.request
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+import kube_client
 from es_client import (
     Elasticsearch,
     ElasticsearchError,
     load_config,
     put_state,
     read_lease,
-    tls_context,
     with_lease,
     without_lease,
 )
@@ -53,8 +51,8 @@ RESULT_FILE = Path("/run/copy/result.json")
 COPY_MOUNT = Path("/copy")
 REPOSITORY_MOUNT = Path("/repository")
 SNAP_DIR = REPOSITORY_MOUNT / ".snap"
-ACCOUNT_DIR = Path("/var/run/secrets/kubernetes.io/serviceaccount")
-KUBERNETES = "https://kubernetes.default.svc"
+ACCOUNT_DIR = kube_client.ACCOUNT_DIR
+KUBERNETES = kube_client.URL
 # Within the termination grace period of the pod (120 s).
 WRITABLE_SECONDS = 90
 stopping = False
@@ -87,36 +85,18 @@ def holder() -> str:
     return os.environ.get("JOB_UID") or os.environ.get("HOSTNAME", "unknown")
 
 
-class Kubernetes:
-    def __init__(self):
-        self.token = (ACCOUNT_DIR / "token").read_text().strip()
-        self.namespace = (ACCOUNT_DIR / "namespace").read_text().strip()
-        self.context = tls_context(ACCOUNT_DIR / "ca.crt", strict=False)
+class Kubernetes(kube_client.Kubernetes):
+    """The client of kube_client.py: an API that cannot be reached means Unavailable, so mode
+    auto falls back to readonly."""
 
-    def request(
-        self, method: str, path: str, body: dict | None = None
-    ) -> tuple[int, dict]:
-        """Any error other than an HTTP status means that the API cannot be used."""
-        request = urllib.request.Request(
-            KUBERNETES + path,
-            data=json.dumps(body).encode() if body is not None else None,
-            method=method,
-            headers={
-                "Content-Type": "application/json",
-                "Authorization": f"Bearer {self.token}",
-            },
-        )
+    def __init__(self):
+        super().__init__(ACCOUNT_DIR, KUBERNETES)
+
+    def request(self, *args, **kwargs) -> tuple[int, dict]:
         try:
-            with urllib.request.urlopen(
-                request, context=self.context, timeout=30
-            ) as answer:
-                return answer.status, json.loads(answer.read() or b"{}")
-        except urllib.error.HTTPError as error:
-            return error.code, {"message": error.read().decode(errors="replace")[:500]}
-        except (urllib.error.URLError, OSError, ValueError) as error:
-            raise Unavailable(
-                f"the Kubernetes API cannot be reached: {error}"
-            ) from None
+            return super().request(*args, **kwargs)
+        except kube_client.KubernetesError as error:
+            raise Unavailable(str(error)) from None
 
 
 def make_read_only(es: Elasticsearch, config: dict) -> None:

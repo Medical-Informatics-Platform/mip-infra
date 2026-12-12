@@ -81,11 +81,14 @@ ECK, after the first sync of `eck-stack`, when the namespace `elastic-system` ex
 
 - `eck-snapshot-admission.yaml` refuses to delete the claims of the snapshot repository and of
   its copy. Argo CD would create a deleted claim again with an empty volume.
+- `eck-platform-health-rbac.yaml` lets the platform health job read nodes, federations and
+  the Submariner tunnels, for the Teams alert when a node or a federation is down.
 - `eck-snapshot-copy-rbac.yaml`, optional, lets the copy job take a VolumeSnapshot of the
   repository volume. Without it, the repository is read-only during the copy.
 
   ```bash
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
   ```
 

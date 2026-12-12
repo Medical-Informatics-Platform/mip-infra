@@ -1,0 +1,152 @@
+{{- if and .Values.platformHealth.enabled .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
+{{- $ph := .Values.platformHealth }}
+{{- $lc := .Values.lifecycle }}
+{{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+{{- $teams := .Values.alertNotifier.teams | default dict }}
+{{- $notify := and .Values.alertNotifier.enabled ($teams.enabled | default false) }}
+# Checks that the nodes and the federations are up, and sends changes to Teams
+# (files/platform_health.py). It reads the Kubernetes API with the ClusterRole of
+# base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand. It has no
+# Elasticsearch credentials. With the alert notifier and Teams on, it mounts only the Teams
+# webhook of the notifier Secret.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-platform-health
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-platform-health
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
+      and only calls the Kubernetes API, and Teams when configured
+spec:
+  schedule: {{ $ph.schedule | quote }}
+  timeZone: {{ $lc.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # One attempt per run; the next run is a few minutes later.
+      backoffLimit: 0
+      activeDeadlineSeconds: 240
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ .Release.Name }}-platform-health
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        spec:
+          restartPolicy: Never
+          serviceAccountName: {{ .Release.Name }}-platform-health
+          # The token is mounted by the volume kube-api.
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: check
+              image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
+              imagePullPolicy: IfNotPresent
+              command: [python, /etc/lifecycle/platform_health.py]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              {{- with $ph.resources }}
+              resources:
+{{ toYaml . | indent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: scripts
+                  mountPath: /etc/lifecycle
+                  readOnly: true
+                - name: kube-api
+                  mountPath: /var/run/secrets/kubernetes.io/serviceaccount
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                {{- if $notify }}
+                - name: notify
+                  mountPath: /etc/notify
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: scripts
+              configMap:
+                name: {{ .Release.Name }}-lifecycle
+                items:
+                  - key: config.json
+                    path: config.json
+                  - key: kube_client.py
+                    path: kube_client.py
+                  - key: teams.py
+                    path: teams.py
+                  - key: platform_health.py
+                    path: platform_health.py
+            - name: kube-api
+              projected:
+                defaultMode: 0444
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 3600
+                  - configMap:
+                      name: kube-root-ca.crt
+                      items:
+                        - key: ca.crt
+                          path: ca.crt
+                  - downwardAPI:
+                      items:
+                        - path: namespace
+                          fieldRef:
+                            fieldPath: metadata.namespace
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Mi
+            {{- if $notify }}
+            - name: notify
+              secret:
+                secretName: {{ include "eck-stack.alertNotifier.secretName" . }}
+                defaultMode: 0444
+                # Without the Secret or the key, nothing is sent.
+                optional: true
+                items:
+                  - key: teams-webhook
+                    path: teams-webhook
+            {{- end }}
+---
+# Identity of the job in the Kubernetes API. Its ClusterRole and Role are applied by hand:
+# base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: {{ .Release.Name }}-platform-health
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-platform-health
+    app.kubernetes.io/instance: {{ .Release.Name }}
+automountServiceAccountToken: false
+---
+# State of the job: when each problem was first seen, and the last Teams message. The job
+# writes data.state; Argo CD leaves it alone (ignoreDifferences in
+# common/monitoring/eck-stack.yaml).
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ .Release.Name }}-platform-health-state
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-platform-health
+    app.kubernetes.io/instance: {{ .Release.Name }}
+data:
+  state: '{}'
+{{- end }}

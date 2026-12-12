@@ -15,15 +15,13 @@ values.
    are resolved. The last message sent is in the index eck-lifecycle-state.
 """
 
-import json
 import signal
 import sys
 import time
 import urllib.error
-import urllib.request
 from datetime import UTC, datetime, timedelta
-from pathlib import Path
 
+import teams
 from es_client import (
     LEASE_HOLDER,
     LEASE_UNTIL,
@@ -36,9 +34,7 @@ from es_client import (
     same,
 )
 
-NOTIFY_DIR = Path("/etc/notify")
 STATE_ID = "notify"
-REMINDER_HOURS = 24
 # A lease longer than this, or than the lease of the copy job if that is longer, is not from a
 # copy job.
 MAX_LEASE_HOURS = 48
@@ -223,34 +219,16 @@ def save_state(es: Elasticsearch, state: dict) -> None:
     put_state(es, STATE_ID, state)
 
 
-def post_to_teams(url: str, text: str) -> None:
-    card = {
-        "$schema": "http://adaptivecards.io/schemas/adaptive-card.json",
-        "type": "AdaptiveCard",
-        "version": "1.4",
-        "body": [{"type": "TextBlock", "text": text, "wrap": True}],
-    }
-    attachment = {
-        "contentType": "application/vnd.microsoft.card.adaptive",
-        "content": card,
-    }
-    request = urllib.request.Request(
-        url,
-        data=json.dumps({"type": "message", "attachments": [attachment]}).encode(),
-        method="POST",
-        headers={"Content-Type": "application/json"},
-    )
-    with urllib.request.urlopen(request, timeout=30):
-        pass
+def post_to_teams(url: str, message: str) -> None:
+    teams.post(url, message)
 
 
 def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
     """Send to Teams, with the webhook of the alert notifier, when the problems changed, once
-    a day while they last, and once when they are resolved."""
+    a day while they last, and once when they are resolved (teams.py)."""
     if not (config.get("notify") or {}).get("teams"):
         return
-    path = NOTIFY_DIR / "teams-webhook"
-    url = path.read_text().strip() if path.is_file() else ""
+    url = teams.webhook()
     if not url:
         print("No Teams webhook in the Secret of the alert notifier: nothing sent")
         return
@@ -267,28 +245,17 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
             return
         state = None
     keys = sorted(problems)
-    if state is not None and keys == state.get("problems", []):
-        if not keys:
-            return
-        if now - state.get("sentAt", 0) < REMINDER_HOURS * 3600:
+    sent = state.get("problems", []) if state is not None else None
+    header = teams.decide(sent, (state or {}).get("sentAt", 0), keys, now)
+    if header is None:
+        if keys:
             print("Teams: these problems were sent already")
-            return
-        header = "still"
-    elif state is not None and not keys:
-        header = "resolved"
-    elif not keys:
         return
-    else:
-        header = "new"
-    source = config["source"]
-    if header == "resolved":
-        text = f"Elasticsearch backups ({source}): all problems are resolved."
-    else:
-        lines = "\n".join(f"- {problems[key]}" for key in keys)
-        prefix = "still " if header == "still" else ""
-        text = f"Elasticsearch backups ({source}), {prefix}{len(keys)} problem(s):\n{lines}"
+    message = teams.text(
+        f"Elasticsearch backups ({config['source']})", header, problems
+    )
     try:
-        post_to_teams(url, text)
+        post_to_teams(url, message)
     except (urllib.error.URLError, OSError) as error:
         # The state is not saved: the next run sends again.
         print(f"Cannot send to Teams: {error}", file=sys.stderr)

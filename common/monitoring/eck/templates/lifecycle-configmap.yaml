@@ -31,6 +31,16 @@ lease for a manual one (files/lifecycle.py). */}}
   "claimName" $lc.repositoryVolume.claimName
   "user" $cp.user.name
   "labels" (dict "app.kubernetes.io/name" (printf "%s-snapshot-copy" .Release.Name) "app.kubernetes.io/component" "repository-view") }}
+{{- $ph := .Values.platformHealth }}
+{{- $platformHealth := dict
+  "namespace" $esNs
+  "source" (printf "%s-platform-health in %s" .Release.Name $esNs)
+  "stateConfigMap" (printf "%s-platform-health-state" .Release.Name)
+  "graceMinutes" $ph.graceMinutes
+  "federationLabel" $ph.federationLabel
+  "controllerService" $ph.controllerService
+  "submarinerNamespace" $ph.submarinerNamespace
+  "teams" (and .Values.alertNotifier.enabled ($teams.enabled | default false)) }}
 {{- $config := dict
   "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)
   "user" $lc.user.name
@@ -40,7 +50,8 @@ lease for a manual one (files/lifecycle.py). */}}
   "ilmPolicies" (dict "names" $lc.ilmPolicies "body" $ilm)
   "health" $health
   "notify" $notify
-  "copy" $copy }}
+  "copy" $copy
+  "platformHealth" $platformHealth }}
 # Scripts of the lifecycle, snapshot copy and stage CronJobs (files/*.py), and their settings,
 # rendered from the lifecycle values.
 apiVersion: v1
@@ -53,7 +64,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
   config.json: {{ toPrettyJson $config | quote }}
-{{- range $file := list "es_client.py" "lifecycle.py" "snapshot_view.py" "snapshot_copy.py" }}
+{{- range $file := list "es_client.py" "kube_client.py" "teams.py" "lifecycle.py" "snapshot_view.py" "snapshot_copy.py" "platform_health.py" }}
   {{ $file }}: |
 {{ $.Files.Get (printf "files/%s" $file) | indent 4 }}
 {{- end }}

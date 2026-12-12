@@ -225,6 +225,28 @@ lifecycle:
       storageClassName: ceph-corbo-rbd-hdd-retain
       accessModes: [ReadWriteOnce]
       size: 500Gi
+# Teams alert when a node or a federation is down (templates/platform-health.yaml,
+# files/platform_health.py). A CronJob reads the Kubernetes API, with the ClusterRole of
+# base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand. It sends to the
+# Teams webhook of the alert notifier when alertNotifier.enabled and alertNotifier.teams.enabled
+# are set; otherwise its log lists the problems. It does not need Elasticsearch.
+platformHealth:
+  enabled: true
+  schedule: '*/5 * * * *'
+  # A problem is reported when it has lasted this long.
+  graceMinutes: 10
+  # Namespaces of the federations, and the Service of their exaflow controller.
+  federationLabel: mip.namespace-type=federation
+  controllerService: exaflow-controller-service
+  # Namespace of the Submariner gateway, for the remote nodes of hybrid federations.
+  submarinerNamespace: submariner-operator
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 64Mi
 kibana:
   enabled: true
   namespace: elastic-system
