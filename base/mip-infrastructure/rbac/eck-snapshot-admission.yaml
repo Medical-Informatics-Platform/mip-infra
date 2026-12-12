@@ -32,8 +32,10 @@ spec:
   validations:
     - expression: 'false'
       message: >-
-        The snapshot claims of ECK are not deleted: the repository or its copy would get a new,
-        empty volume. Delete the ValidatingAdmissionPolicyBinding eck-snapshot-claims first
+        The snapshot claims of ECK are not deleted: the repository or its copy would
+        get a new,
+        empty volume. Delete the ValidatingAdmissionPolicyBinding eck-snapshot-claims
+        first
         (base/mip-infrastructure/rbac/eck-snapshot-admission.yaml).
 ---
 apiVersion: admissionregistration.k8s.io/v1
