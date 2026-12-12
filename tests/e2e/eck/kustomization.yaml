@@ -67,3 +67,17 @@ patches:
               enabled: false
           alertNotifier:
             enabled: false
+          # One ES node, and the kind storage classes are local-path, which serves
+          # ReadWriteOnce only.
+          lifecycle:
+            repositoryVolume:
+              accessModes: [ReadWriteOnce]
+              size: 1Gi
+            # The kind storage classes have no RBD alias.
+            copy:
+              volume:
+                storageClassName: ceph-corbo-cephfs-retain
+                size: 1Gi
+            # A CI runner disk is fuller than a production one.
+            health:
+              maxDiskPercent: 95

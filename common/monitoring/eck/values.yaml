@@ -63,7 +63,7 @@ elasticsearch:
   namespace: elastic-system
   name: elasticsearch-sample
   # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
-  version: 8.19.19
+  version: 8.19.26
   labels: {}
   annotations: {}
   # No `http:` block: only set it to override operator defaults. Zero-value
@@ -97,12 +97,138 @@ elasticsearch:
               requests:
                 storage: 50Gi
             storageClassName: ceph-corbo-rbd-hdd-retain
+# Retention of the Beats data: the last `onlineDays` stay searchable in Elasticsearch, and daily
+# snapshots keep every index for `snapshots.retention.expireAfter` after that. A CronJob writes
+# the snapshot repository, the snapshot policy and the ILM policies of the Beats through the
+# Elasticsearch API, and checks that backups work (templates/lifecycle-*.yaml,
+# files/lifecycle.py). Every nodeSet gets `path.repo` and the repository volume
+# (templates/elasticsearch.yaml).
+lifecycle:
+  enabled: true
+  # Every hour, so a changed policy is written again and a problem is seen soon.
+  schedule: 17 * * * *
+  # Time zone of the schedules of all lifecycle CronJobs.
+  timeZone: Etc/UTC
+  # Image of the lifecycle, copy and stage CronJobs. Their scripts are files/*.py and use the
+  # standard library only.
+  image:
+    repository: python
+    # renovate: datasource=docker depName=python
+    tag: 3.13.18-alpine3.25@sha256:87f4d9a392eadb3a39dc97fbed5a9cc78656c84b3d9b90661ec819ac16aa44c5
+  resources:
+    requests:
+      cpu: 10m
+      memory: 32Mi
+    limits:
+      cpu: 100m
+      memory: 128Mi
+  # Elasticsearch user of the lifecycle job, in place of the elastic superuser. Its role can
+  # write the repository and the policies, take snapshots, and manage the Beats indices: ILM and
+  # SLM act with the privileges of the user who wrote their policy. It cannot delete a snapshot
+  # or read documents (templates/lifecycle-user.yaml). The password is generated once; Argo CD
+  # keeps it (ignoreDifferences in common/monitoring/eck-stack.yaml).
+  user:
+    name: eck-lifecycle
+  # ILM policies named like the Beats, which use them for their data streams.
+  ilmPolicies: [filebeat, metricbeat]
+  rollover:
+    maxAge: 1d
+    maxPrimaryShardSize: 10gb
+  # Days after rollover until an index is deleted from Elasticsearch. It is deleted only after a
+  # snapshot of the policy below holds it (ILM action wait_for_snapshot).
+  onlineDays: 30
+  snapshots:
+    # The repository is the subdirectory of this name on the repository volume.
+    repository: mip-snapshots
+    # Mount path of the repository volume on every Elasticsearch node (path.repo).
+    path: /usr/share/elasticsearch/snapshots
+    policy: daily-snapshots
+    # Elasticsearch cron syntax (seconds first), UTC.
+    schedule: 0 30 1 * * ?
+    indices: [filebeat-*, metricbeat-*]
+    retention:
+      expireAfter: 365d
+      minCount: 30
+      maxCount: 500
+  # The lifecycle job fails when one of these checks fails. With alertNotifier.enabled,
+  # alertNotifier.teams.enabled and notify, it also sends the problems to the Teams webhook of
+  # the alert notifier: when they change, once a day while they last, and when they are
+  # resolved.
+  health:
+    # Hours since the last successful snapshot.
+    maxSnapshotAgeHours: 36
+    # Hours an index may wait for a snapshot before ILM deletes it.
+    maxWaitForSnapshotHours: 48
+    # Disk use of any Elasticsearch node. The disk watermarks of Elasticsearch are 85, 90 and
+    # 95%: this warns before them.
+    maxDiskPercent: 80
+    # Indicators of the Elasticsearch health report that must be green.
+    indicators: [disk, ilm, slm, repository_integrity]
+    notify: true
+  # One ReadWriteMany volume, mounted on all Elasticsearch nodes. Retain: the snapshots stay when
+  # the claim is deleted. Grow it with the storage class (allowVolumeExpansion). An empty
+  # storageClassName means the default storage class.
+  repositoryVolume:
+    claimName: elasticsearch-snapshots
+    storageClassName: ceph-corbo-cephfs-retain
+    accessModes: [ReadWriteMany]
+    size: 500Gi
+  # Copy of the repository on a volume that only the copy and stage CronJobs mount, never
+  # Elasticsearch (templates/snapshot-*.yaml, files/snapshot_*.py). Elasticsearch, ECK and the
+  # elastic user cannot change or delete it. The job copies the files it does not have yet and
+  # never overwrites one, so deleted or changed snapshots in the repository stay in the copy.
+  copy:
+    enabled: true
+    # Daily, after the snapshot of 01:30 UTC.
+    schedule: 30 4 * * *
+    # The copy reads a view of the repository that does not change during the copy
+    # (files/snapshot_view.py):
+    # - snapshot: a CephFS VolumeSnapshot of the repository volume. Needs a VolumeSnapshotClass
+    #   for CephFS and base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml.
+    # - readonly: the repository is read-only during the copy; snapshots started then fail.
+    # - auto: snapshot when the cluster can take one, otherwise readonly.
+    mode: auto
+    # Elasticsearch user of the sidecar that opens the view. It can only read and write the
+    # repository settings (templates/lifecycle-user.yaml); Argo CD keeps its password too.
+    user:
+      name: eck-snapshot-copy
+    # Empty: the default VolumeSnapshotClass of the CephFS driver.
+    volumeSnapshotClassName: ''
+    snapshotTimeoutMinutes: 10
+    # In readonly mode, how long to wait for a running snapshot or deletion to end.
+    readOnlyTimeoutMinutes: 60
+    # The job is stopped after this time, and the repository is writable again. The next run
+    # continues the copy. The first copy is the longest.
+    deadlineHours: 12
+    # A file is deleted from the copy when it is older than this and the repository no longer
+    # has it. A data file is written when its index is first snapshot, and the last snapshot
+    # that holds it normally expires 30 + 365 days later.
+    keepDays: 400
+    # Directory next to the repository on the repository volume, where the suspended CronJob
+    # <release>-snapshot-stage copies a lineage of the copy for a restore (README, "Restore
+    # from the copy"). Elasticsearch sees it under snapshots.path.
+    stagingDirectory: restore-staging
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        cpu: 500m
+        memory: 128Mi
+    # With a storage class that binds on first use (WaitForFirstConsumer), the claim stays
+    # Pending, and the Argo CD Application Progressing, until the first run of the job.
+    # An empty storageClassName means the default storage class.
+    volume:
+      claimName: elasticsearch-snapshots-copy
+      storageClassName: ceph-corbo-rbd-hdd-retain
+      accessModes: [ReadWriteOnce]
+      size: 500Gi
 kibana:
   enabled: true
   namespace: elastic-system
   name: kibana-sample
   # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
-  version: 8.19.19
+  version: 8.19.26
   count: 1
   labels: {}
   annotations: {}
@@ -136,27 +262,16 @@ observability:
   filebeat:
     enabled: false
     # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
-    version: 8.19.19
+    version: 8.19.26
     state:
       persistence:
         storageClassName: ceph-corbo-rbd-hdd-retain
         size: 2Gi
     config:
-      # Keep federation-* namespace logs only; rollover early and delete after 14d.
+      # Keep federation-* namespace logs only. The ILM policy `filebeat` comes from `lifecycle`
+      # above; overwrite: false keeps the Beat from replacing it at start.
       setup.ilm.enabled: true
-      setup.ilm.overwrite: true
-      setup.ilm.policy:
-        phases:
-          hot:
-            min_age: 0ms
-            actions:
-              rollover:
-                max_age: 7d
-                max_primary_shard_size: 5gb
-          delete:
-            min_age: 14d
-            actions:
-              delete: {}
+      setup.ilm.overwrite: false
       filebeat:
         autodiscover:
           providers:
@@ -188,26 +303,16 @@ observability:
   metricbeat:
     enabled: false
     # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
-    version: 8.19.19
+    version: 8.19.26
     state:
       persistence:
         storageClassName: ceph-corbo-rbd-hdd-retain
         size: 2Gi
     config:
+      # The ILM policy `metricbeat` comes from `lifecycle` above; overwrite: false keeps the Beat
+      # from replacing it at start.
       setup.ilm.enabled: true
-      setup.ilm.overwrite: true
-      setup.ilm.policy:
-        phases:
-          hot:
-            min_age: 0ms
-            actions:
-              rollover:
-                max_age: 7d
-                max_primary_shard_size: 5gb
-          delete:
-            min_age: 14d
-            actions:
-              delete: {}
+      setup.ilm.overwrite: false
       metricbeat:
         data_stream:
           enabled: true
@@ -280,12 +385,6 @@ alertNotifier:
   extraEnv: []
   teams:
     enabled: true
-  webex:
-    enabled: true
-    roomId: ''
-    roomIdKey: webexRoomId
-    personEmail: ''
-    tokenKey: webexBotToken
   state:
     path: /var/lib/eck-notifier/state.json
     persistence:
@@ -304,8 +403,6 @@ alertNotifier:
       esUser: ''
       esPass: ''
       teamsWebhook: ''
-      webexBotToken: ''
-      webexRoomId: ''
   es:
     index: .internal.alerts-observability.logs.alerts-default-*
     querySize: 200

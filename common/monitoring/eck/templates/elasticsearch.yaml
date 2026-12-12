@@ -1,4 +1,73 @@
 {{- if .Values.elasticsearch.enabled }}
+{{- $lc := .Values.lifecycle }}
+{{- /*
+Every nodeSet gets fsGroup 1000, as ECK sets it by default, with fsGroupChangePolicy
+OnRootMismatch. The Ceph CSI drivers apply fsGroup (fsGroupPolicy File): without
+OnRootMismatch, the kubelet changes the group of every file of every volume at each start of
+a node, the shared snapshot repository included.
+
+With lifecycle enabled, every nodeSet also gets the snapshot repository: path.repo in its config,
+the repository volume, and its mount on the elasticsearch container. Added here, so the nodeSet
+lists of the values, of common/monitoring/eck-stack.yaml and of the e2e overlay need no copy of
+it.
+*/}}
+{{- $repositories := list }}
+{{- if $lc.enabled }}
+{{- $repositories = append $repositories (dict "name" "snapshots" "path" $lc.snapshots.path "claimName" $lc.repositoryVolume.claimName) }}
+{{- end }}
+{{- $nodeSets := list }}
+{{- range .Values.elasticsearch.nodeSets }}
+{{- $nodeSet := deepCopy . }}
+{{- $podTemplate := $nodeSet.podTemplate | default dict }}
+{{- $spec := $podTemplate.spec | default dict }}
+{{- $securityContext := $spec.securityContext | default dict }}
+{{- if not (hasKey $securityContext "fsGroup") }}{{ $_ := set $securityContext "fsGroup" 1000 }}{{ end }}
+{{- if not (hasKey $securityContext "fsGroupChangePolicy") }}{{ $_ := set $securityContext "fsGroupChangePolicy" "OnRootMismatch" }}{{ end }}
+{{- $_ := set $spec "securityContext" $securityContext }}
+{{- if $repositories }}
+{{- $config := $nodeSet.config | default dict }}
+{{- /* Keep existing entries first: Elasticsearch resolves relative locations against the first. */}}
+{{- $repoPaths := get $config "path.repo" | default list }}
+{{- if kindIs "string" $repoPaths }}{{ $repoPaths = list $repoPaths }}{{ end }}
+{{- $volumes := $spec.volumes | default list }}
+{{- $mounts := list }}
+{{- range $repositories }}
+{{- if not (has .path $repoPaths) }}{{ $repoPaths = append $repoPaths .path }}{{ end }}
+{{- $volumes = append $volumes (dict "name" .name "persistentVolumeClaim" (dict "claimName" .claimName)) }}
+{{- $mounts = append $mounts (dict "name" .name "mountPath" .path) }}
+{{- end }}
+{{- $_ := set $config "path.repo" $repoPaths }}
+{{- $_ := set $nodeSet "config" $config }}
+{{- $_ := set $spec "volumes" $volumes }}
+{{- $containers := list }}
+{{- $found := false }}
+{{- range ($spec.containers | default list) }}
+{{- $container := deepCopy . }}
+{{- if eq $container.name "elasticsearch" }}
+{{- $_ := set $container "volumeMounts" (concat ($container.volumeMounts | default list) $mounts) }}
+{{- $found = true }}
+{{- end }}
+{{- $containers = append $containers $container }}
+{{- end }}
+{{- if not $found }}
+{{- $containers = append $containers (dict "name" "elasticsearch" "volumeMounts" $mounts) }}
+{{- end }}
+{{- $_ := set $spec "containers" $containers }}
+{{- end }}
+{{- $_ := set $podTemplate "spec" $spec }}
+{{- $_ := set $nodeSet "podTemplate" $podTemplate }}
+{{- $nodeSets = append $nodeSets $nodeSet }}
+{{- end }}
+{{- /* The file-realm users and roles of the lifecycle and copy jobs (templates/lifecycle-user.yaml). */}}
+{{- $auth := deepCopy (.Values.elasticsearch.auth | default dict) }}
+{{- if $lc.enabled }}
+{{- $fileRealm := append ($auth.fileRealm | default list) (dict "secretName" (printf "%s-lifecycle-user" .Release.Name)) }}
+{{- if $lc.copy.enabled }}
+{{- $fileRealm = append $fileRealm (dict "secretName" (printf "%s-snapshot-copy-user" .Release.Name)) }}
+{{- end }}
+{{- $_ := set $auth "fileRealm" $fileRealm }}
+{{- $_ := set $auth "roles" (append ($auth.roles | default list) (dict "secretName" (printf "%s-lifecycle-roles" .Release.Name))) }}
+{{- end }}
 apiVersion: elasticsearch.k8s.elastic.co/v1
 kind: Elasticsearch
 metadata:
@@ -14,6 +83,10 @@ metadata:
 {{- end }}
 spec:
   version: {{ .Values.elasticsearch.version | quote }}
+{{- with $auth }}
+  auth:
+{{ toYaml . | indent 4 }}
+{{- end }}
 {{- with .Values.elasticsearch.http }}
   http:
 {{ toYaml . | indent 4 }}
@@ -23,5 +96,5 @@ spec:
 {{ toYaml . | indent 4 }}
 {{- end }}
   nodeSets:
-{{ toYaml .Values.elasticsearch.nodeSets | indent 4 }}
+{{ toYaml $nodeSets | indent 4 }}
 {{- end }}

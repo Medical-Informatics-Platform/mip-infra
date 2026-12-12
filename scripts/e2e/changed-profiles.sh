@@ -57,6 +57,7 @@ while IFS= read -r f; do
     common/monitoring/*|tests/e2e/eck/*)                   eck=true ;;
     common/haproxy-ingress/*)                              haproxy=true ;;
     base/mip-infrastructure/rbac/haproxy-public-rbac.yaml) haproxy=true ;;
+    base/mip-infrastructure/rbac/eck-snapshot-*.yaml)     eck=true ;;
     common/datacatalog/*|tests/e2e/datacatalog/*)          datacatalog=true ;;
 
     # --- federation AppProject template: the federation profiles helm-template

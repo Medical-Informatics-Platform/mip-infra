@@ -76,6 +76,19 @@ Submariner:
 - `submariner-remote-admission.yaml` holds the Role and the admission policies of the remote nodes' broker accounts ([hybrid-federations.md](hybrid-federations.md)).
 - Create the IPsec PSK before the first sync of `submariner-operator` ([common/submariner/README.md](../common/submariner/README.md), Install, step 2).
 
+ECK, after the first sync of `eck-stack`, when the namespace `elastic-system` exists
+([common/monitoring/eck/README.md](../common/monitoring/eck/README.md#retention-and-backups)):
+
+- `eck-snapshot-admission.yaml` refuses to delete the claims of the snapshot repository and of
+  its copy. Argo CD would create a deleted claim again with an empty volume.
+- `eck-snapshot-copy-rbac.yaml`, optional, lets the copy job take a VolumeSnapshot of the
+  repository volume. Without it, the repository is read-only during the copy.
+
+  ```bash
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+  ```
+
 ## 4. Bootstrap the AppProjects
 
 Nothing else syncs until the project `mip-argo-project-infrastructure` exists:

@@ -1,0 +1,70 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
+{{- $lc := .Values.lifecycle }}
+{{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+{{- /*
+File-realm users of the lifecycle jobs (spec.auth in templates/elasticsearch.yaml).
+
+eck-lifecycle, for the lifecycle job: writes the repository and the policies, takes snapshots,
+manages the Beats indices, reads the cluster health. ILM and SLM act with the privileges of the
+user who last wrote their policy: SLM takes the scheduled snapshots (create_snapshot), ILM rolls
+over and deletes the Beats indices (manage). SLM deletes expired snapshots itself. The index
+eck-lifecycle-state holds the last Teams message sent (files/lifecycle.py).
+
+eck-snapshot-copy, for the sidecar of the copy job: reads and writes the repository settings
+only, to make the repository read-only. The sidecar has a Kubernetes token too, so it gets the
+least.
+
+Neither can delete a repository or a snapshot, read documents, or manage users.
+*/}}
+{{- $users := list (dict
+  "name" $lc.user.name
+  "secret" (printf "%s-lifecycle-user" .Release.Name)
+  "role" (dict
+    "cluster" (list "manage_ilm" "manage_slm" "create_snapshot" "monitor" "cluster:admin/repository/get" "cluster:admin/repository/put")
+    "indices" (list
+      (dict "names" $lc.snapshots.indices "privileges" (list "view_index_metadata" "manage"))
+      (dict "names" (list "eck-lifecycle-state") "privileges" (list "read" "index" "create_index" "view_index_metadata"))))) }}
+{{- if $lc.copy.enabled }}
+{{- $users = append $users (dict
+  "name" $lc.copy.user.name
+  "secret" (printf "%s-snapshot-copy-user" .Release.Name)
+  "role" (dict "cluster" (list "cluster:admin/repository/get" "cluster:admin/repository/put"))) }}
+{{- end }}
+{{- $roles := dict }}
+{{- range $users }}
+{{- $_ := set $roles .name .role }}
+{{- $existing := lookup "v1" "Secret" $ns .secret }}
+{{- $password := randAlphaNum 40 | b64enc }}
+{{- if and $existing $existing.data }}
+{{- $password = $existing.data.password | default $password }}
+{{- end }}
+# The password is generated at the first install. Helm keeps it with lookup. Argo CD cannot look
+# it up: it keeps it with ignoreDifferences and RespectIgnoreDifferences in
+# common/monitoring/eck-stack.yaml.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .secret }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ $.Release.Name }}-lifecycle
+    app.kubernetes.io/instance: {{ $.Release.Name }}
+type: kubernetes.io/basic-auth
+data:
+  username: {{ .name | b64enc }}
+  password: {{ $password }}
+  roles: {{ .name | b64enc }}
+---
+{{- end }}
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ .Release.Name }}-lifecycle-roles
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
+    app.kubernetes.io/instance: {{ .Release.Name }}
+type: Opaque
+data:
+  roles.yml: {{ $roles | toYaml | b64enc }}
+{{- end }}

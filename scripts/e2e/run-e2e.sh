@@ -339,7 +339,58 @@ profile_eck() {
 
   step "Apply eck-stack Application (CI overlay: shrunk values)"
   render_and_rewrite "$REPO_ROOT/tests/e2e/eck" "$WORKDIR/eck.yaml" 1
+  # operator.yaml above creates elastic-system without the labels of the Application's
+  # managedNamespaceMetadata. Argo CD 3.6 then hangs when its sync adds them ("waiting for
+  # healthy state of /Namespace/elastic-system", argoproj/argo-cd#31436) and does not retry the
+  # revision. In production the namespace already carries the labels. Set them here first, as
+  # the Application declares them.
+  local ns_labels
+  ns_labels=$(yq 'select(.kind == "Application" and .metadata.name == "eck-stack")
+    | .spec.syncPolicy.managedNamespaceMetadata.labels | to_entries | .[] | .key + "=" + .value' \
+    "$WORKDIR/eck.yaml")
+  [[ -n "$ns_labels" ]] || fail "no managedNamespaceMetadata labels in the eck-stack Application"
+  # shellcheck disable=SC2086  # one argument per label
+  kubectl label namespace elastic-system --overwrite $ns_labels
+  # The Role of the snapshot copy job, applied by hand in production too. kind has no
+  # VolumeSnapshot API, so the job falls back to making the repository read-only.
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml"
+  # The admission policy that keeps the snapshot claims from being deleted, applied by hand too.
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-admission.yaml"
   kubectl apply -f "$WORKDIR/eck.yaml"
+  # The kind storage classes bind a volume only when a pod uses it (WaitForFirstConsumer), and
+  # only the snapshot copy job uses the copy volume, once a day. A Pending claim keeps the
+  # Application Progressing, so a pod that only mounts the claims binds them. It mounts the
+  # repository claim too: on kind both must be on the node of the copy job. The Ceph storage
+  # classes in production bind at once.
+  retry 60 5 "Argo CD did not create the claim elasticsearch-snapshots-copy" \
+    kubectl -n elastic-system get pvc elasticsearch-snapshots-copy -o name
+  kubectl -n elastic-system apply -f - <<MANIFEST
+apiVersion: v1
+kind: Pod
+metadata:
+  name: e2e-bind-snapshot-volumes
+spec:
+  restartPolicy: Never
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 65534
+    seccompProfile: {type: RuntimeDefault}
+  containers:
+    - name: bind
+      image: $PROBE_IMAGE
+      command: ["true"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: {drop: [ALL]}
+      volumeMounts:
+        - {name: repository, mountPath: /repository, readOnly: true}
+        - {name: copy, mountPath: /copy, readOnly: true}
+  volumes:
+    - name: repository
+      persistentVolumeClaim: {claimName: elasticsearch-snapshots, readOnly: true}
+    - name: copy
+      persistentVolumeClaim: {claimName: elasticsearch-snapshots-copy, readOnly: true}
+MANIFEST
   # Argo ships built-in Lua health for Elastic CRDs, so Healthy already
   # means the ES cluster reports green — asserted explicitly below anyway.
   wait_app eck-stack 900
@@ -371,6 +422,184 @@ profile_eck() {
     '"value":[1-9]' "ES indexes and finds a written document" -k -u "elastic:${es_pw}"
   assert_body elastic-system "https://kibana-sample-kb-http:5601/api/status" \
     '"level":"available"' "Kibana /api/status reports available" -k -u "elastic:${es_pw}"
+
+  step "Verify that the snapshot claims cannot be deleted"
+  local claim out
+  for claim in elasticsearch-snapshots elasticsearch-snapshots-copy; do
+    if out=$(kubectl -n elastic-system delete pvc "$claim" --dry-run=server 2>&1); then
+      fail "the claim $claim can be deleted: $out"
+    fi
+    grep -q eck-snapshot-claims <<<"$out" || fail "deleting $claim failed for another reason: $out"
+  done
+  echo "OK: the admission policy refuses to delete the snapshot claims"
+
+  # Names of the Jobs and indices of this run, so that a kept cluster can run the test again.
+  local run
+  run=$(date +%s)
+  local es=https://elasticsearch-sample-es-http:9200 es_auth=(-k -u "elastic:${es_pw}")
+  local body
+
+  step "Verify retention: snapshot repository, snapshot policy, ILM policies"
+  # Run the lifecycle CronJob once instead of waiting for its schedule. It uses its own
+  # file-realm user and ends with its health checks.
+  run_job eck-lifecycle "e2e-lifecycle-$run" 300
+  grep -q '^Health: OK' <<<"$JOB_LOG" || fail "the lifecycle job found problems"
+  assert_body elastic-system "$es/_snapshot/mip-snapshots" \
+    '"location":"/usr/share/elasticsearch/snapshots/mip-snapshots"' \
+    "the repository is a subdirectory of the volume" "${es_auth[@]}"
+  assert_body elastic-system "$es/_snapshot/mip-snapshots/_verify" '"nodes"' \
+    "every ES node can write the snapshot repository" "${es_auth[@]}" -X POST
+  assert_body elastic-system "$es/_ilm/policy/filebeat,metricbeat" \
+    '"wait_for_snapshot":\{"policy":"daily-snapshots"\}' \
+    "ILM policies delete only after a snapshot" "${es_auth[@]}"
+  # An index that the snapshot policy selects (the Beats are off here), then one run of the policy.
+  probe_curl elastic-system "${es_auth[@]}" \
+    -X POST -H 'Content-Type: application/json' -d '{"probe":"e2e"}' \
+    "$es/filebeat-e2e/_doc?refresh=true" >/dev/null \
+    || fail "cannot write to the index filebeat-e2e"
+  local snapshot
+  snapshot=$(take_snapshot "$es" "${es_auth[@]}")
+  echo "OK: snapshot $snapshot of the policy daily-snapshots succeeded"
+
+  step "Verify that ILM rolls over and deletes with the privileges of the lifecycle user"
+  # ILM acts with the privileges of the user that wrote the policy, eck-lifecycle. A data stream
+  # on the policy filebeat is moved to the rollover step, then its first index to the delete
+  # step (past wait_for_snapshot).
+  local stream="filebeat-e2e-ilm-$run" first
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d "{\"index_patterns\":[\"$stream\"],\"data_stream\":{},\"priority\":500,\"template\":{\"settings\":{\"index.lifecycle.name\":\"filebeat\"}}}" \
+    "$es/_index_template/e2e-ilm-$run" >/dev/null || fail "cannot create the index template e2e-ilm-$run"
+  probe_curl elastic-system "${es_auth[@]}" -X POST -H 'Content-Type: application/json' \
+    -d '{"@timestamp":"2026-01-01T00:00:00Z"}' "$es/$stream/_doc?refresh=true" >/dev/null \
+    || fail "cannot write to the data stream $stream"
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/_data_stream/$stream") \
+    || fail "cannot read the data stream $stream"
+  first=$(yq -p json '.data_streams[0].indices[0].index_name' <<<"$body")
+  # A new index waits in the phase new until the next ILM run (10 minutes) unless its policy
+  # was just written: move it from there too.
+  ilm_move "$es" "$first" '"name":"(complete|check-rollover-ready)"' \
+    '{"phase":"hot","action":"rollover","name":"attempt-rollover"}' "${es_auth[@]}"
+  ilm_move "$es" "$first" '"phase":"hot","action":"complete"' \
+    '{"phase":"delete","action":"delete","name":"delete"}' "${es_auth[@]}"
+  retry 30 2 "ILM did not delete $first" \
+    bash -c "body=\$(kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 $(printf '%q ' "${es_auth[@]}") \
+      '$es/_data_stream/$stream') && ! grep -q '$first' <<<\"\$body\""
+  echo "OK: ILM rolled $stream over and deleted $first"
+  probe_curl elastic-system "${es_auth[@]}" -X DELETE "$es/_data_stream/$stream" >/dev/null \
+    || fail "cannot delete the data stream $stream"
+  probe_curl elastic-system "${es_auth[@]}" -X DELETE "$es/_index_template/e2e-ilm-$run" >/dev/null \
+    || fail "cannot delete the index template e2e-ilm-$run"
+
+  step "Verify the copy of the snapshot repository"
+  run_job eck-snapshot-copy "e2e-snapshot-copy-$run" 300
+  grep -q '(readonly) to /copy/mip-snapshots/' <<<"$JOB_LOG" \
+    || fail "the copy job did not fall back to a read-only repository, or not into a lineage"
+  grep -qE '^snapshots in the copy: [1-9]' <<<"$JOB_LOG" || fail "the copy holds no snapshot"
+  echo "OK: the copy volume holds the snapshot"
+  kubectl -n elastic-system logs "job/e2e-snapshot-copy-$run" -c view
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/_snapshot/mip-snapshots") \
+    || fail "cannot read the repository settings"
+  if grep -q readonly <<<"$body"; then fail "the repository is still read-only: $body"; fi
+  take_snapshot "$es" "${es_auth[@]}" >/dev/null
+  echo "OK: the repository is writable again after the copy"
+
+  step "Verify a restore from the copy"
+  run_job eck-snapshot-stage "e2e-snapshot-list-$run" 300 ACTION=list
+  grep -qE '^  index-[0-9]+: [1-9][0-9]* snapshots' <<<"$JOB_LOG" \
+    || fail "the stage job lists no generation"
+  run_job eck-snapshot-stage "e2e-snapshot-stage-$run" 300
+  local staged=/usr/share/elasticsearch/snapshots/restore-staging restored="restored-$run-filebeat-e2e"
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d "{\"type\":\"fs\",\"settings\":{\"location\":\"$staged\",\"readonly\":true}}" \
+    "$es/_snapshot/e2e-from-copy" >/dev/null || fail "cannot register the staged copy"
+  assert_body elastic-system "$es/_snapshot/e2e-from-copy/_verify_integrity" '"result":"pass"' \
+    "the staged copy passes the repository integrity check" "${es_auth[@]}" -X POST --max-time 120
+  probe_curl elastic-system "${es_auth[@]}" -X POST -H 'Content-Type: application/json' \
+    -d "{\"indices\":\"filebeat-e2e\",\"rename_pattern\":\"(.+)\",\"rename_replacement\":\"restored-$run-\$1\",\"ignore_index_settings\":[\"index.lifecycle.name\"]}" \
+    "$es/_snapshot/e2e-from-copy/$snapshot/_restore?wait_for_completion=true" >/dev/null \
+    || fail "cannot restore $snapshot from the staged copy"
+  assert_body elastic-system "$es/$restored/_search?q=probe:e2e" '"value":[1-9]' \
+    "the document restored from the copy is readable" "${es_auth[@]}"
+  probe_curl elastic-system "${es_auth[@]}" -X DELETE "$es/$restored" >/dev/null \
+    || fail "cannot delete the index $restored"
+  probe_curl elastic-system "${es_auth[@]}" -X DELETE "$es/_snapshot/e2e-from-copy" >/dev/null \
+    || fail "cannot unregister the staged copy"
+  run_job eck-snapshot-stage "e2e-snapshot-clear-$run" 300 ACTION=clear
+
+  step "Verify that the lifecycle job undoes changes"
+  # An added phase, and a read-only repository with an expired lease, as a killed copy job
+  # leaves it.
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d '{"policy":{"phases":{"hot":{"min_age":"0ms","actions":{"rollover":{"max_age":"1d","max_primary_shard_size":"10gb"}}},"warm":{"min_age":"1d","actions":{"readonly":{}}},"delete":{"min_age":"30d","actions":{"wait_for_snapshot":{"policy":"daily-snapshots"},"delete":{}}}}}}' \
+    "$es/_ilm/policy/filebeat" >/dev/null || fail "cannot change the ILM policy filebeat"
+  probe_curl elastic-system "${es_auth[@]}" -X PUT -H 'Content-Type: application/json' \
+    -d '{"type":"fs","settings":{"location":"/usr/share/elasticsearch/snapshots/mip-snapshots","compress":true,"readonly":true,"eck_copy_lease_until":"2020-01-01T00:00:00+00:00","eck_copy_lease_holder":"e2e"}}' \
+    "$es/_snapshot/mip-snapshots" >/dev/null || fail "cannot make the repository read-only"
+  run_job eck-lifecycle "e2e-lifecycle-repair-$run" 300
+  grep -q '^Health: OK' <<<"$JOB_LOG" || fail "the lifecycle job found problems"
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/_ilm/policy/filebeat") \
+    || fail "cannot read the ILM policy filebeat"
+  if grep -q '"warm"' <<<"$body"; then fail "the lifecycle job kept the added phase warm"; fi
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/_snapshot/mip-snapshots") \
+    || fail "cannot read the repository settings"
+  if grep -q readonly <<<"$body"; then fail "the lifecycle job left the repository read-only"; fi
+  echo "OK: the lifecycle job removed the added phase and made the repository writable"
+}
+
+# run_job <cronjob> <job> <timeout-seconds> [NAME=VALUE...] — run a job from an eck CronJob in
+# elastic-system, with the given environment of its first container, and wait for it. Sets
+# JOB_LOG to the log of its main container.
+run_job() {
+  local cronjob=$1 job=$2 timeout=$3 manifest pair
+  shift 3
+  manifest=$(kubectl -n elastic-system create job --from="cronjob/$cronjob" "$job" \
+    --dry-run=client -o yaml)
+  for pair in "$@"; do
+    manifest=$(NAME="${pair%%=*}" VALUE="${pair#*=}" yq \
+      '(.spec.template.spec.containers[0].env[] | select(.name == strenv(NAME))).value = strenv(VALUE)' \
+      <<<"$manifest")
+  done
+  kubectl -n elastic-system apply -f - <<<"$manifest"
+  if ! kubectl -n elastic-system wait --for=condition=complete "job/$job" --timeout="${timeout}s"; then
+    kubectl -n elastic-system logs "job/$job" --all-containers >&2 || true
+    fail "job $job did not complete"
+  fi
+  JOB_LOG=$(kubectl -n elastic-system logs "job/$job")
+  echo "$JOB_LOG"
+}
+
+# ilm_move <es-url> <index> <step pattern> <next step JSON> <curl-args...> — wait until the
+# current ILM step of the index, as {"phase","action","name"}, matches the extended regular
+# expression, then move it to the next step.
+ilm_move() {
+  local es=$1 index=$2 wait_for=$3 next=$4 current='' body
+  shift 4
+  for _ in $(seq 1 30); do
+    if body=$(probe_curl elastic-system "$@" "$es/$index/_ilm/explain"); then
+      current=$(yq -p json -o json -I0 \
+        ".indices.\"$index\" | {\"phase\": .phase, \"action\": .action, \"name\": .step}" <<<"$body")
+      grep -qE "$wait_for" <<<"$current" && break
+    fi
+    sleep 2
+  done
+  grep -qE "$wait_for" <<<"$current" || fail "$index is not at the ILM step $wait_for: $current"
+  probe_curl elastic-system "$@" -X POST -H 'Content-Type: application/json' \
+    -d "{\"current_step\":$current,\"next_step\":$next}" "$es/_ilm/move/$index" >/dev/null \
+    || fail "cannot move $index to $next"
+}
+
+# take_snapshot <es-url> <curl-args...> — run the snapshot policy once, wait for success, and
+# print the snapshot name.
+take_snapshot() {
+  local es=$1 snapshot
+  shift
+  snapshot=$(probe_curl elastic-system "$@" -X POST "$es/_slm/policy/daily-snapshots/_execute" \
+    | sed -n 's/.*"snapshot_name":"\([^"]*\)".*/\1/p')
+  [[ -n "$snapshot" ]] || fail "snapshot policy daily-snapshots did not start a snapshot"
+  retry 30 5 "snapshot $snapshot did not succeed" \
+    bash -c "kubectl -n elastic-system exec e2e-probe -- curl -fsS --max-time 15 $(printf '%q ' "$@") \
+      '$es/_snapshot/mip-snapshots/$snapshot' | grep -q '\"state\":\"SUCCESS\"'"
+  echo "$snapshot"
 }
 
 profile_haproxy() {

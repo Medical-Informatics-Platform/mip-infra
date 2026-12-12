@@ -1,0 +1,51 @@
+---
+# Keeps the snapshot claims of the ECK chart (common/monitoring/eck) from being deleted
+# (Kubernetes 1.30 or later).
+#
+# elasticsearch-snapshots holds the snapshot repository, elasticsearch-snapshots-copy its copy.
+# If one is deleted, Argo CD creates it again at once, with a new, empty volume. The old volume
+# stays (storage class Retain), but binding it again needs Argo CD paused
+# (common/monitoring/eck/README.md, "The repository volume").
+#
+# Every delete of these claims is refused, also by cluster administrators, and a deletion of
+# the namespace elastic-system stays stuck on them. To delete one on purpose, delete the binding
+# eck-snapshot-claims first, and apply this file again after.
+# The names are the defaults of lifecycle.repositoryVolume.claimName and
+# lifecycle.copy.volume.claimName.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: eck-snapshot-claims
+spec:
+  # A CEL error or an unavailable policy denies the request rather than letting it through.
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: elastic-system
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [DELETE]
+        resources: [persistentvolumeclaims]
+        resourceNames: [elasticsearch-snapshots, elasticsearch-snapshots-copy]
+  validations:
+    - expression: 'false'
+      message: >-
+        The snapshot claims of ECK are not deleted: the repository or its copy would
+        get a new,
+        empty volume. Delete the ValidatingAdmissionPolicyBinding eck-snapshot-claims
+        first
+        (base/mip-infrastructure/rbac/eck-snapshot-admission.yaml).
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: eck-snapshot-claims
+spec:
+  policyName: eck-snapshot-claims
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: elastic-system

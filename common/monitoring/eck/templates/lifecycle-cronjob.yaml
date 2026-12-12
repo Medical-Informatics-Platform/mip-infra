@@ -1,0 +1,114 @@
+{{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled }}
+{{- $lc := .Values.lifecycle }}
+{{- $esNs := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+{{- $teams := .Values.alertNotifier.teams | default dict }}
+{{- $notify := and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false) }}
+# Writes the snapshot repository, the snapshot policy and the ILM policies of the Beats, and
+# checks that backups work (files/lifecycle.py). It has no Kubernetes token. It logs in as
+# eck-lifecycle (templates/lifecycle-user.yaml), with the password mounted as a file. With the
+# alert notifier and Teams on, it also mounts the Teams webhook of the notifier Secret, not the
+# Elasticsearch password in it.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ .Release.Name }}-lifecycle
+  namespace: {{ $esNs }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    checkov.io/skip1: CKV2_K8S_6=no NetworkPolicy in elastic-system; the pod opens no port
+      and only calls the Elasticsearch HTTP service, and Teams when configured
+spec:
+  schedule: {{ $lc.schedule | quote }}
+  timeZone: {{ $lc.timeZone | quote }}
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      # One attempt per run: the script retries a temporary error itself.
+      backoffLimit: 0
+      activeDeadlineSeconds: 600
+      template:
+        metadata:
+          labels:
+            app.kubernetes.io/name: {{ .Release.Name }}-lifecycle
+            app.kubernetes.io/instance: {{ .Release.Name }}
+        spec:
+          restartPolicy: Never
+          automountServiceAccountToken: false
+          enableServiceLinks: false
+          securityContext:
+            runAsNonRoot: true
+            # The script writes nothing, so any UID works.
+            runAsUser: 65534
+            runAsGroup: 65534
+            seccompProfile:
+              type: RuntimeDefault
+          containers:
+            - name: apply
+              image: {{ printf "%s:%s" $lc.image.repository $lc.image.tag }}
+              imagePullPolicy: IfNotPresent
+              command: [python, /etc/lifecycle/lifecycle.py]
+              env:
+                - name: PYTHONDONTWRITEBYTECODE
+                  value: '1'
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities:
+                  drop: [ALL]
+              {{- with $lc.resources }}
+              resources:
+{{ toYaml . | indent 16 }}
+              {{- end }}
+              volumeMounts:
+                - name: lifecycle
+                  mountPath: /etc/lifecycle
+                  readOnly: true
+                - name: es-ca
+                  mountPath: /etc/es-ca
+                  readOnly: true
+                - name: es-user
+                  mountPath: /etc/es-user
+                  readOnly: true
+                - name: tmp
+                  mountPath: /tmp
+                {{- if $notify }}
+                - name: notify
+                  mountPath: /etc/notify
+                  readOnly: true
+                {{- end }}
+          volumes:
+            - name: lifecycle
+              configMap:
+                name: {{ .Release.Name }}-lifecycle
+            - name: es-user
+              secret:
+                secretName: {{ .Release.Name }}-lifecycle-user
+                defaultMode: 0444
+                items:
+                  - key: password
+                    path: password
+            - name: es-ca
+              secret:
+                secretName: {{ .Values.elasticsearch.name }}-es-http-certs-public
+                items:
+                  - key: ca.crt
+                    path: ca.crt
+            - name: tmp
+              emptyDir:
+                sizeLimit: 1Mi
+            {{- if $notify }}
+            - name: notify
+              secret:
+                secretName: {{ include "eck-stack.alertNotifier.secretName" . }}
+                defaultMode: 0444
+                # Without the Secret or the key, nothing is sent.
+                optional: true
+                items:
+                  - key: teams-webhook
+                    path: teams-webhook
+            {{- end }}
+{{- end }}

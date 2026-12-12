@@ -55,6 +55,17 @@ spec:
   destination:
     server: https://kubernetes.default.svc
     namespace: elastic-system
+  # The chart generates the passwords of the lifecycle users at each render: keep the ones
+  # created at the first sync (RespectIgnoreDifferences below).
+  ignoreDifferences:
+    - kind: Secret
+      name: eck-lifecycle-user
+      namespace: elastic-system
+      jsonPointers: [/data/password]
+    - kind: Secret
+      name: eck-snapshot-copy-user
+      namespace: elastic-system
+      jsonPointers: [/data/password]
   syncPolicy:
     # Beats run with hostNetwork/hostPath mounts and DAC_READ_SEARCH to collect
     # node-level logs and metrics, so the namespace must opt out of PSA baseline.
@@ -83,3 +94,4 @@ spec:
       # Elastic CRs that the ECK operator concurrently mutates.
       - ServerSideApply=true
       - CreateNamespace=true
+      - RespectIgnoreDifferences=true
