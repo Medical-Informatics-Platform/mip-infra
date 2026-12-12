@@ -4,8 +4,8 @@
 # fails and sends nothing.
 #
 # Read only, and nothing secret: nodes, namespaces, EndpointSlices (the ready controllers of
-# the federations), and the Submariner Gateway and Endpoint objects (the remote clusters). The
-# only write is the state ConfigMap of the job.
+# the federations), the Submariner Gateway and Endpoint objects (the remote clusters), and the
+# Elasticsearch resource (its health). The only write is the state ConfigMap of the job.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -44,6 +44,11 @@ rules:
     resources: [configmaps]
     resourceNames: [eck-platform-health-state]
     verbs: [get, patch]
+  # The health that ECK reports for the Elasticsearch cluster.
+  - apiGroups: [elasticsearch.k8s.elastic.co]
+    resources: [elasticsearches]
+    resourceNames: [elasticsearch-sample]
+    verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding

@@ -10,7 +10,7 @@ values.
 2. The copy job (snapshot_view.py) keeps the repository read-only during a copy, under a
    lease in the repository settings. After the lease ends, the repository is made writable.
 3. Health checks, also of the copy job: the time of its last success is in the index
-   eck-lifecycle-state. Every problem is printed and fails the job. With Teams configured, the
+   eck-snapshot-copy-state. Every problem is printed and fails the job. With Teams configured, the
    problems are sent there: when they change, once a day while they last, and once when they
    are resolved. The last message sent is in the index eck-lifecycle-state.
 """
@@ -23,6 +23,7 @@ from datetime import UTC, datetime, timedelta
 
 import teams
 from es_client import (
+    COPY_STATE_INDEX,
     LEASE_HOLDER,
     LEASE_UNTIL,
     Elasticsearch,
@@ -148,7 +149,7 @@ def check_health(es: Elasticsearch, config: dict) -> Problems:
 
     if config["copy"].get("enabled"):
         # The sidecar of the copy job writes the time of the last successful copy.
-        copied = get_state(es, "copy").get("lastSuccess")
+        copied = get_state(es, "copy", COPY_STATE_INDEX).get("lastSuccess")
         hours = (now_ms / 1000 - (copied or info["modified_date_millis"] / 1000)) / 3600
         if hours > health["maxCopyAgeHours"]:
             problems["copy-age"] = (
@@ -236,17 +237,15 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
     try:
         state = load_state(es)
     except Exception as error:
-        # Without the last message, send only every unreadHours. The chart sets 6 for the
-        # hourly default schedule and 1, every run, for any other schedule.
-        print(f"Cannot read the last message sent: {error}", file=sys.stderr)
-        hours = config["notify"].get("unreadHours", 1)
-        if datetime.now(UTC).hour % hours:
-            print(f"Teams: sent only at hours divisible by {hours} (UTC)")
-            return
-        state = None
+        # Elasticsearch cannot be read, so nothing is known of the last message. The platform
+        # health job reports an Elasticsearch that is down, with its state outside
+        # Elasticsearch (platform_health.py).
+        print(
+            f"Cannot read the last message sent, nothing sent: {error}", file=sys.stderr
+        )
+        return
     keys = sorted(problems)
-    sent = state.get("problems", []) if state is not None else None
-    header = teams.decide(sent, (state or {}).get("sentAt", 0), keys, now)
+    header = teams.decide(state.get("problems", []), state.get("sentAt", 0), keys, now)
     if header is None:
         if keys:
             print("Teams: these problems were sent already")

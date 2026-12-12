@@ -22,8 +22,8 @@ is killed, the lifecycle job makes the repository writable after the lease.
 
 The view is written to /run/copy/view.json, {"mode", "path"} or {"error"}. The copy container
 starts after that file exists (startup probe). On SIGTERM, sent when the copy container has
-ended or the job deadline has passed, the sidecar stores the time of a successful copy
-(/run/copy/result.json) in the index eck-lifecycle-state, and closes the view.
+ended or the job deadline has passed, the sidecar closes the view, then stores the time of a
+successful copy (/run/copy/result.json) in the index eck-snapshot-copy-state.
 """
 
 import fcntl
@@ -37,6 +37,7 @@ from pathlib import Path
 
 import kube_client
 from es_client import (
+    COPY_STATE_INDEX,
     Elasticsearch,
     ElasticsearchError,
     load_config,
@@ -53,7 +54,7 @@ REPOSITORY_MOUNT = Path("/repository")
 SNAP_DIR = REPOSITORY_MOUNT / ".snap"
 ACCOUNT_DIR = kube_client.ACCOUNT_DIR
 KUBERNETES = kube_client.URL
-# Within the termination grace period of the pod (120 s).
+# Within the termination grace period of the pod (150 s), with time left to report the copy.
 WRITABLE_SECONDS = 90
 stopping = False
 
@@ -318,7 +319,8 @@ def open_view(config: dict) -> dict:
 
 def report_copy(config: dict) -> None:
     """Store the time of the last successful copy, which the copy container wrote to
-    RESULT_FILE, in Elasticsearch: the lifecycle job reports when it is too old."""
+    RESULT_FILE, in Elasticsearch: the lifecycle job reports when it is too old. Runs after the
+    view is closed, with short timeouts, inside the termination grace period of the pod."""
     if not RESULT_FILE.exists():
         print("The copy did not succeed: nothing to report")
         return
@@ -328,14 +330,15 @@ def report_copy(config: dict) -> None:
         "lineage": result["lineage"],
         "mode": result["mode"],
     }
-    for attempt in range(1, 4):
+    for attempt in range(1, 3):
         try:
-            put_state(Elasticsearch(config, config["copy"]["user"]), "copy", document)
+            es = Elasticsearch(config, config["copy"]["user"])
+            put_state(es, "copy", document, COPY_STATE_INDEX, timeout=10)
             print("Reported the successful copy")
             return
         except Exception as error:
             print(f"Attempt {attempt} to report the copy: {error}", file=sys.stderr)
-            time.sleep(5)
+            time.sleep(2)
 
 
 def release(config: dict, view: dict) -> None:
@@ -399,8 +402,9 @@ def main() -> int:
             print(f"No view of the repository: {view['error']}", file=sys.stderr)
     while not stopping:
         time.sleep(1)
-    report_copy(config)
+    # First the view: a slow report must not leave the repository read-only.
     release(config, view)
+    report_copy(config)
     return 0
 
 

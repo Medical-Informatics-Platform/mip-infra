@@ -21,9 +21,11 @@ PASSWORD_FILE = Path("/etc/es-user/password")
 CA_FILE = Path("/etc/es-ca/ca.crt")
 TIMEOUT_SECONDS = 30
 
-# Index of the small state documents of the jobs: the last Teams message sent (lifecycle.py)
-# and the last successful copy (snapshot_view.py).
+# Indices of the small state documents of the jobs, one per writer: the last Teams message of
+# the lifecycle job (lifecycle.py), and the last successful copy, written by the sidecar of the
+# copy job (snapshot_view.py). Neither user can write the index of the other.
 STATE_INDEX = "eck-lifecycle-state"
+COPY_STATE_INDEX = "eck-snapshot-copy-state"
 
 # Repository settings of the lease: until when the copy job may keep the repository
 # read-only, and which Job holds it (its uid).
@@ -88,22 +90,28 @@ class Elasticsearch:
         return json.loads(text) if text else {}
 
 
-def get_state(es: Elasticsearch, name: str) -> dict:
+def get_state(es: Elasticsearch, name: str, index: str = STATE_INDEX) -> dict:
     """A state document, {} if there is none yet."""
-    answer = es.request("GET", f"{STATE_INDEX}/_doc/{name}")
+    answer = es.request("GET", f"{index}/_doc/{name}")
     return (answer or {}).get("_source", {})
 
 
-def put_state(es: Elasticsearch, name: str, document: dict) -> None:
-    if es.request("GET", STATE_INDEX) is None:
+def put_state(
+    es: Elasticsearch,
+    name: str,
+    document: dict,
+    index: str = STATE_INDEX,
+    timeout: float = TIMEOUT_SECONDS,
+) -> None:
+    if es.request("GET", index, timeout=timeout) is None:
         settings = {"index": {"number_of_shards": 1, "auto_expand_replicas": "0-1"}}
         try:
-            es.request("PUT", STATE_INDEX, {"settings": settings})
+            es.request("PUT", index, {"settings": settings}, timeout=timeout)
         except ElasticsearchError as error:
-            # The other job created it meanwhile.
+            # Created meanwhile by another run.
             if error.status != 400 or "already_exists" not in error.answer:
                 raise
-    es.request("PUT", f"{STATE_INDEX}/_doc/{name}", document)
+    es.request("PUT", f"{index}/_doc/{name}", document, timeout=timeout)
 
 
 @dataclass(frozen=True)

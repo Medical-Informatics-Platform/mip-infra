@@ -225,7 +225,7 @@ lifecycle:
       storageClassName: ceph-corbo-rbd-hdd-retain
       accessModes: [ReadWriteOnce]
       size: 500Gi
-# Teams alert when a node or a federation is down (templates/platform-health.yaml,
+# Teams alert when a node, a federation or Elasticsearch is down (templates/platform-health.yaml,
 # files/platform_health.py). A CronJob reads the Kubernetes API, with the ClusterRole of
 # base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand. It sends to the
 # Teams webhook of the alert notifier when alertNotifier.enabled and alertNotifier.teams.enabled

@@ -196,6 +196,7 @@ The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 mi
 | A node is down | A node of the cluster is not Ready |
 | A federation is down | No ready endpoint of the Service `exaflow-controller-service` in a namespace with the label `mip.namespace-type=federation`. The readiness probe of the controller is `/healthcheck`, which fails when the controller cannot reach its workers, local or remote |
 | A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
+| Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown. The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself |
 
 A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). Two cases are reported although nothing broke:
 
@@ -204,7 +205,7 @@ A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinute
 
 With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the reported problems to the Teams webhook of the alert notifier: when the set of problems changes, once a day while they last, and once when they are resolved. Its log lists them in any case, and the job fails while there are problems.
 
-The job reads only the Kubernetes API, so it also alerts when Elasticsearch is down. It keeps its state, when each problem was first seen and the last message sent, in the ConfigMap `eck-platform-health-state`. It needs the ClusterRole in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand: list nodes, namespaces, EndpointSlices and the Submariner Gateway and Endpoint objects, and write its own ConfigMap. Without it the job fails and sends nothing.
+The job reads only the Kubernetes API, so it also alerts when Elasticsearch is down. It keeps its state, when each problem was first seen and the last message sent, in the ConfigMap `eck-platform-health-state`. It needs the RBAC in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand: list nodes, namespaces, EndpointSlices and the Submariner Gateway and Endpoint objects, read the Elasticsearch resource, and write its own ConfigMap. Without it the job fails and sends nothing. With `platformHealth.enabled` off, nothing reports an Elasticsearch that is down.
 
 ## Retention and backups
 
@@ -236,7 +237,7 @@ A failed check fails the job. Its log lists the problems: `kubectl -n elastic-sy
 
 A failing or hanging copy job shows up through the copy check above. A lifecycle job that cannot start at all, for example because its image cannot be pulled, alerts no one: nothing in the cluster watches the status of Jobs. Look at `kubectl -n elastic-system get jobs` after a change of the chart.
 
-With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the problems to the Teams webhook of the [alert notifier](#alert-notifier-configuration): when the set of problems changes, once a day while they last, and once when they are resolved. The last message sent is kept in the index `eck-lifecycle-state`. When that index cannot be read, for example when Elasticsearch is down, the job sends only at 00, 06, 12 and 18 UTC. It mounts only the webhook key of the notifier Secret.
+With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the problems to the Teams webhook of the [alert notifier](#alert-notifier-configuration): when the set of problems changes, once a day while they last, and once when they are resolved. The last message sent is kept in the index `eck-lifecycle-state`. When that index cannot be read, as when Elasticsearch is down, the job sends nothing: the platform health job reports an Elasticsearch that is down ([Platform alerts](#platform-alerts)). It mounts only the webhook key of the notifier Secret.
 
 ### Users
 
@@ -244,8 +245,8 @@ The jobs log in as file-realm users, not as `elastic`. ECK creates them from the
 
 | User | Used by | Can |
 | --- | --- | --- |
-| `eck-lifecycle` | The lifecycle job | Write the repository, the snapshot policy and the ILM policies. Take snapshots (`create_snapshot`) and manage the indices `filebeat-*` and `metricbeat-*` (`manage`). Read the cluster health. Write the index `eck-lifecycle-state` |
-| `eck-snapshot-copy` | The sidecar of the copy job | Read and write the repository settings, to make the repository read-only. Write the index `eck-lifecycle-state`, for the time of the last successful copy |
+| `eck-lifecycle` | The lifecycle job | Write the repository, the snapshot policy and the ILM policies. Take snapshots (`create_snapshot`) and manage the indices `filebeat-*` and `metricbeat-*` (`manage`). Read the cluster health. Write the index `eck-lifecycle-state`, read `eck-snapshot-copy-state` |
+| `eck-snapshot-copy` | The sidecar of the copy job | Read and write the repository settings, to make the repository read-only. Write its own index `eck-snapshot-copy-state`, for the time of the last successful copy |
 
 ILM and SLM act with the privileges of the user who last wrote their policy. So `eck-lifecycle` needs `create_snapshot` for the scheduled snapshots of SLM, and `manage` for the rollover and delete of ILM.
 
@@ -342,11 +343,30 @@ Each copy run:
 3. Copies the files that the copy does not have, and never overwrites a file. A snapshot deleted or changed in the repository therefore stays in the copy, with the older `index-N` generations that list it. Data files come first and generations last, so a run stopped at the deadline leaves no generation without its files; the next run continues. Each file is synced to disk before it gets its name.
 4. Skips `index.latest`, the only file Elasticsearch rewrites, and the `tests-*` directories of a repository verification.
 5. Fails when a directory or file cannot be read, or when a file in the copy has another size than in the repository. Elasticsearch never rewrites a file, so that means damage, in the copy or in the repository.
-6. Leaves the time of the copy for the sidecar, which stores it in the index `eck-lifecycle-state` for the health check.
+6. Leaves the time of the copy for the sidecar, which stores it in the index `eck-snapshot-copy-state` for the health check, after it has closed the view.
+
+The copy container accepts a view only inside the repository mount: the repository directory, or the same directory in a CephFS snapshot under `.snap`. It mounts both read-only, so the sidecar, which writes the path of the view, cannot point the copy anywhere else.
 
 On the copy volume, the jobs use only the directory `mip-snapshots`. The log of a run shows the files deleted and copied, the number of snapshots in the copy, the range of generations and the size: `kubectl -n elastic-system logs job/<job> -c copy`.
 
 The copy is on the same Ceph cluster as Elasticsearch. It does not protect against the loss of that cluster, or against a Kubernetes administrator.
+
+### Turning lifecycle off
+
+`lifecycle.enabled: false` removes the CronJobs, the repository mount and the two users, but not what they wrote to Elasticsearch. The snapshot policy would then fail, and ILM would never delete, as `wait_for_snapshot` waits for a snapshot that no longer comes. First remove those, with the `elastic` password:
+
+```bash
+curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_slm/policy/daily-snapshots"
+# Write the ILM policies filebeat and metricbeat again without wait_for_snapshot, or with the
+# delete phase you want, for example:
+curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
+  "https://localhost:9200/_ilm/policy/filebeat" -d '{"policy": {"phases": {
+    "hot": {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "10gb"}}},
+    "delete": {"min_age": "30d", "actions": {"delete": {}}}}}}'
+curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/mip-snapshots"
+```
+
+Then turn `lifecycle.enabled` off. The volumes and the snapshots in them stay: the claims are kept, and the admission policy refuses to delete them.
 
 ### Restore from the copy
 

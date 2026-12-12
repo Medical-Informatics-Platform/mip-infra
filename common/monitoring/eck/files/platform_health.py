@@ -13,6 +13,8 @@ Problems:
 - remote:<cluster>: a remote cluster that joined Submariner (an Endpoint object of another
   cluster) has no connected tunnel at the active gateway: the remote node of a hybrid
   federation is down, or cannot be reached. Skipped where Submariner is not installed.
+- elasticsearch: the health that ECK reports for the Elasticsearch resource is red or unknown.
+  The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself.
 
 A problem is reported when it has lasted graceMinutes. The state, when each problem was first
 seen and which problems were sent to Teams, is in the ConfigMap <release>-platform-health-state.
@@ -134,6 +136,28 @@ def check_remote_clusters(kube: Kubernetes, config: dict) -> Problems:
     return problems
 
 
+def check_elasticsearch(kube: Kubernetes, config: dict) -> Problems:
+    """The health that ECK reports for the Elasticsearch resource. Yellow means unassigned
+    replicas, so only red and unknown count as down."""
+    name = config["elasticsearch"]
+    answer = get(
+        kube,
+        f"/apis/elasticsearch.k8s.elastic.co/v1/namespaces/{config['namespace']}"
+        f"/elasticsearches/{name}",
+        missing_ok=True,
+    )
+    if answer is None:
+        return {"elasticsearch": f"Elasticsearch {name} does not exist"}
+    status = answer.get("status") or {}
+    health = status.get("health", "unknown")
+    if health in ("green", "yellow"):
+        return {}
+    return {
+        "elasticsearch": f"Elasticsearch {name} is {health}"
+        f" (phase {status.get('phase', 'unknown')}): no logs or backups"
+    }
+
+
 def state_path(config: dict) -> str:
     return f"/api/v1/namespaces/{config['namespace']}/configmaps/{config['stateConfigMap']}"
 
@@ -169,6 +193,7 @@ def main() -> int:
             check_nodes(kube)
             | check_federations(kube, config)
             | check_remote_clusters(kube, config)
+            | check_elasticsearch(kube, config)
         )
     except (CheckError, KubernetesError, OSError, ValueError, KeyError) as error:
         # Without the API nothing can be checked or remembered: report only, every run.

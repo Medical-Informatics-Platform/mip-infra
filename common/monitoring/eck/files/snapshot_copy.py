@@ -252,10 +252,30 @@ def summary(target: Path) -> None:
     print(f"size: {size / 2**30:.1f} GiB")
 
 
+def view_source(path: str, repository: str) -> Path | None:
+    """The path of the view, if it is the repository on its read-only mount, or the repository
+    in a CephFS snapshot of that mount. The sidecar writes the path, but cannot create such a
+    directory, so it cannot point the copy anywhere else."""
+    source = Path(os.path.normpath(path))
+    if source == REPOSITORY_ROOT / repository:
+        return source
+    try:
+        parts = source.relative_to(REPOSITORY_ROOT).parts
+    except ValueError:
+        return None
+    if len(parts) == 3 and parts[0] == ".snap" and parts[2] == repository:
+        return source
+    return None
+
+
 def copy(repository: str) -> int:
     view = json.loads(VIEW_FILE.read_text())
     if "error" in view:
         print(f"No consistent view of the repository: {view['error']}", file=sys.stderr)
+        return 1
+    source = view_source(view["path"], repository)
+    if source is None:
+        print(f"The view {view['path']} is not the repository: stop", file=sys.stderr)
         return 1
     base = COPY_ROOT / repository
     base.mkdir(exist_ok=True)
@@ -265,7 +285,7 @@ def copy(repository: str) -> int:
         except BlockingIOError:
             print("Another copy run holds the lock: stop", file=sys.stderr)
             return 1
-        return copy_locked(Path(view["path"]), base, view["mode"])
+        return copy_locked(source, base, view["mode"])
 
 
 def copy_locked(source: Path, base: Path, mode: str) -> int:
@@ -323,14 +343,9 @@ def staging(repository: str) -> int:
     base = COPY_ROOT / repository
     lineage = os.environ.get("LINEAGE") or read_current(base)
     target = REPOSITORY_ROOT / os.environ["STAGING_DIRECTORY"]
-    if action == "clear":
-        if target.exists():
-            shutil.rmtree(target)
-        target.with_name(target.name + ".lineage").unlink(missing_ok=True)
-        print(f"Deleted {target}")
-        return 0
     # The lock of the sidecar of the copy job, and the lock of its copy container, which the
-    # copy container holds for the whole copy, also while the sidecar restarts.
+    # copy container holds for the whole copy, also while the sidecar restarts. Every action
+    # takes them, so no two stage jobs, and no stage and copy job, run at once.
     paths = [COPY_ROOT] + ([base / LOCK] if (base / LOCK).exists() else [])
     descriptors = []
     try:
@@ -338,7 +353,7 @@ def staging(repository: str) -> int:
             descriptor = try_lock(path)
             if descriptor is None:
                 print(
-                    "A copy job uses the copy volume: start again later",
+                    "A copy or stage job uses the copy volume: start again later",
                     file=sys.stderr,
                 )
                 return 1
@@ -350,6 +365,12 @@ def staging(repository: str) -> int:
 
 
 def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> int:
+    if action == "clear":
+        if target.exists():
+            shutil.rmtree(target)
+        target.with_name(target.name + ".lineage").unlink(missing_ok=True)
+        print(f"Deleted {target}")
+        return 0
     if lineage is None or not (base / lineage).is_dir():
         print(f"No lineage {lineage} in {base}", file=sys.stderr)
         return 1

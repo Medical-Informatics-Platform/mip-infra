@@ -10,11 +10,7 @@
 {{- $ilm := dict "policy" (dict "phases" (dict "hot" $hot "delete" $delete)) }}
 {{- $health := dict "indices" $lc.snapshots.indices "maxSnapshotAgeHours" $lc.health.maxSnapshotAgeHours "maxCopyAgeHours" $lc.health.maxCopyAgeHours "maxWaitForSnapshotHours" $lc.health.maxWaitForSnapshotHours "maxDiskPercent" $lc.health.maxDiskPercent "indicators" $lc.health.indicators }}
 {{- $teams := .Values.alertNotifier.teams | default dict }}
-{{- /* Without its last message, the lifecycle job sends only at hours divisible by unreadHours:
-6 with the hourly default schedule, 1 (every run) with any other, so that no schedule silences
-it. */}}
-{{- $unreadHours := ternary 6 1 (eq (index (splitList " " $lc.schedule) 1) "*") }}
-{{- $notify := dict "teams" (and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false)) "unreadHours" $unreadHours }}
+{{- $notify := dict "teams" (and .Values.alertNotifier.enabled $lc.health.notify ($teams.enabled | default false)) }}
 {{- $cp := $lc.copy }}
 {{- /* A longer copy lease would pass the 48-hour limit after which the lifecycle job takes a
 lease for a manual one (files/lifecycle.py). */}}
@@ -36,6 +32,7 @@ lease for a manual one (files/lifecycle.py). */}}
   "namespace" $esNs
   "source" (printf "%s-platform-health in %s" .Release.Name $esNs)
   "stateConfigMap" (printf "%s-platform-health-state" .Release.Name)
+  "elasticsearch" .Values.elasticsearch.name
   "graceMinutes" $ph.graceMinutes
   "federationLabel" $ph.federationLabel
   "controllerService" $ph.controllerService

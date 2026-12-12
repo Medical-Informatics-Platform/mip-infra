@@ -433,7 +433,13 @@ MANIFEST
     fi
     grep -q eck-snapshot-claims <<<"$out" || fail "deleting $claim failed for another reason: $out"
   done
-  echo "OK: the admission policy refuses to delete the snapshot claims"
+  # A collection delete, as the deletion of the namespace does it, sends no name.
+  if out=$(kubectl delete --raw \
+    "/api/v1/namespaces/elastic-system/persistentvolumeclaims?dryRun=All&labelSelector=app.kubernetes.io%2Fname%3Delasticsearch-snapshots" 2>&1); then
+    fail "a collection delete can delete the snapshot claims: $out"
+  fi
+  grep -q eck-snapshot-claims <<<"$out" || fail "the collection delete failed for another reason: $out"
+  echo "OK: the admission policy refuses to delete the snapshot claims, also in a collection delete"
 
   # Names of the Jobs and indices of this run, so that a kept cluster can run the test again.
   local run
@@ -500,7 +506,7 @@ MANIFEST
   echo "OK: the copy volume holds the snapshot"
   kubectl -n elastic-system logs "job/e2e-snapshot-copy-$run" -c view
   # The sidecar stores the time of the copy, which the lifecycle job checks.
-  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/eck-lifecycle-state/_doc/copy") \
+  body=$(probe_curl elastic-system "${es_auth[@]}" "$es/eck-snapshot-copy-state/_doc/copy") \
     || fail "the copy job stored no result"
   grep -q '"lastSuccess"' <<<"$body" || fail "the stored copy result has no time: $body"
   echo "OK: the copy job stored the time of the copy"

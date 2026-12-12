@@ -45,7 +45,8 @@ spec:
           # The token is mounted in the sidecar only (volume kube-api).
           automountServiceAccountToken: false
           enableServiceLinks: false
-          terminationGracePeriodSeconds: 120
+          # The sidecar closes the view (up to 90 s), then reports the copy (up to 25 s).
+          terminationGracePeriodSeconds: 150
           securityContext:
             runAsNonRoot: true
             runAsUser: 65534
