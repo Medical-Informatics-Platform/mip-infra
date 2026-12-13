@@ -1,6 +1,12 @@
 {{- if and .Values.elasticsearch.enabled .Values.lifecycle.enabled .Values.lifecycle.copy.enabled }}
 {{- $lc := .Values.lifecycle }}
 {{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
+{{- /* The stage job writes and clears this directory on the repository volume: never the
+repository itself, and nothing outside the volume. */}}
+{{- $staging := toString $lc.copy.stagingDirectory }}
+{{- if or (not $staging) (eq $staging $lc.snapshots.repository) (contains "/" $staging) (hasPrefix "." $staging) }}
+{{- fail "lifecycle.copy.stagingDirectory must be a plain directory name, not the repository" }}
+{{- end }}
 # For a restore from the copy (README, "Restore from the copy"). Suspended: start it by hand with
 # kubectl create job --from=cronjob/{{ .Release.Name }}-snapshot-stage. ACTION list prints the
 # generations in the copy, stage copies a lineage of the copy to the directory

@@ -225,11 +225,12 @@ lifecycle:
       storageClassName: ceph-corbo-rbd-hdd-retain
       accessModes: [ReadWriteOnce]
       size: 500Gi
-# Teams alert when a node, a federation or Elasticsearch is down (templates/platform-health.yaml,
-# files/platform_health.py). A CronJob reads the Kubernetes API, with the ClusterRole of
-# base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand. It sends to the
-# Teams webhook of the alert notifier when alertNotifier.enabled and alertNotifier.teams.enabled
-# are set; otherwise its log lists the problems. It does not need Elasticsearch.
+# Teams alert when a node, a federation, Elasticsearch or a lifecycle job is down
+# (templates/platform-health.yaml, files/platform_health.py). A CronJob reads the Kubernetes API,
+# with the RBAC of base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand.
+# It sends to the Teams webhook of the alert notifier when alertNotifier.enabled and
+# alertNotifier.teams.enabled are set; otherwise its log lists the problems. It does not need
+# Elasticsearch.
 platformHealth:
   enabled: true
   schedule: '*/5 * * * *'
@@ -240,6 +241,11 @@ platformHealth:
   controllerService: exaflow-controller-service
   # Namespace of the Submariner gateway, for the remote nodes of hybrid federations.
   submarinerNamespace: submariner-operator
+  # Hours without a successful run of the lifecycle and copy CronJobs. Seen from the Kubernetes
+  # API, so a job that cannot reach Elasticsearch or cannot start counts too.
+  maxHoursWithoutSuccess:
+    lifecycle: 3
+    copy: 36
   resources:
     requests:
       cpu: 10m

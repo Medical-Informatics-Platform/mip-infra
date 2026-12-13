@@ -197,6 +197,7 @@ The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 mi
 | A federation is down | No ready endpoint of the Service `exaflow-controller-service` in a namespace with the label `mip.namespace-type=federation`. The readiness probe of the controller is `/healthcheck`, which fails when the controller cannot reach its workers, local or remote |
 | A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
 | Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown. The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself |
+| A lifecycle job does not run | No successful run of the CronJob `eck-lifecycle` for 3 hours, or of `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`). Covers a job that fails, cannot reach Elasticsearch, or cannot start. A job that fails because of a problem it reports itself shows up here too |
 
 A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). Two cases are reported although nothing broke:
 
@@ -205,7 +206,7 @@ A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinute
 
 With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the reported problems to the Teams webhook of the alert notifier: when the set of problems changes, once a day while they last, and once when they are resolved. Its log lists them in any case, and the job fails while there are problems.
 
-The job reads only the Kubernetes API, so it also alerts when Elasticsearch is down. It keeps its state, when each problem was first seen and the last message sent, in the ConfigMap `eck-platform-health-state`. It needs the RBAC in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand: list nodes, namespaces, EndpointSlices and the Submariner Gateway and Endpoint objects, read the Elasticsearch resource, and write its own ConfigMap. Without it the job fails and sends nothing. With `platformHealth.enabled` off, nothing reports an Elasticsearch that is down.
+The job reads only the Kubernetes API, so it also alerts when Elasticsearch is down. It keeps its state, when each problem was first seen and the last message sent, in the ConfigMap `eck-platform-health-state`. It needs the RBAC in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand: list nodes, namespaces, EndpointSlices and the Submariner Gateway and Endpoint objects, read the Elasticsearch resource and the two CronJobs, and write its own ConfigMap. Without it the job fails and sends nothing. The file names objects of the release `eck` with the default values; with other names, change them there too. A check that the RBAC does not cover is reported as failed, and the others still run. With `platformHealth.enabled` off, nothing reports an Elasticsearch that is down.
 
 ## Retention and backups
 
@@ -256,7 +257,7 @@ Neither user can delete a repository or a snapshot, read documents, or manage us
 
 The repository volume holds the only copy of older data in Elasticsearch. Helm and Argo CD never delete it (`helm.sh/resource-policy: keep`, `Prune=false,Delete=false`), and the storage class keeps the volume when the claim is deleted. When it gets full, increase `lifecycle.repositoryVolume.size`: the storage class allows expansion.
 
-The admission policy in [`eck-snapshot-admission.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-admission.yaml) refuses every delete of the claims `elasticsearch-snapshots` and `elasticsearch-snapshots-copy`. Without it, a deleted claim stays until the pods that mount it stop. Then Argo CD creates it again at once, with a new, empty volume, and Elasticsearch starts a new repository. To delete a claim on purpose, delete the binding `eck-snapshot-claims` first.
+The admission policy in [`eck-snapshot-admission.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-admission.yaml) refuses every delete of the claims `elasticsearch-snapshots` and `elasticsearch-snapshots-copy`, the default names; with other claim names, change them there too. Without it, a deleted claim stays until the pods that mount it stop. Then Argo CD creates it again at once, with a new, empty volume, and Elasticsearch starts a new repository. To delete a claim on purpose, delete the binding `eck-snapshot-claims` first.
 
 If a claim was deleted anyway, the old volume stays, Released. The copy keeps the snapshots of the old repository in its lineage: restore them as in [Restore from the copy](#restore-from-the-copy), with `LINEAGE` set.
 
@@ -353,20 +354,23 @@ The copy is on the same Ceph cluster as Elasticsearch. It does not protect again
 
 ### Turning lifecycle off
 
-`lifecycle.enabled: false` removes the CronJobs, the repository mount and the two users, but not what they wrote to Elasticsearch. The snapshot policy would then fail, and ILM would never delete, as `wait_for_snapshot` waits for a snapshot that no longer comes. First remove those, with the `elastic` password:
+`lifecycle.enabled: false` removes the CronJobs, the repository mount and the two users, but not what they wrote to Elasticsearch. The snapshot policy would then fail, and ILM would never delete, as `wait_for_snapshot` waits for a snapshot that no longer comes. So:
 
-```bash
-curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_slm/policy/daily-snapshots"
-# Write the ILM policies filebeat and metricbeat again without wait_for_snapshot, or with the
-# delete phase you want, for example:
-curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
-  "https://localhost:9200/_ilm/policy/filebeat" -d '{"policy": {"phases": {
-    "hot": {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "10gb"}}},
-    "delete": {"min_age": "30d", "actions": {"delete": {}}}}}}'
-curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/mip-snapshots"
-```
+1. Turn `lifecycle.enabled` off, and wait until Argo CD has removed the CronJob `eck-lifecycle`: otherwise its next run writes everything back.
+2. Remove what it wrote, with the `elastic` password. The ILM policies were written by `eck-lifecycle`, which no longer exists, so ILM fails on them until they are written again:
 
-Then turn `lifecycle.enabled` off. The volumes and the snapshots in them stay: the claims are kept, and the admission policy refuses to delete them.
+   ```bash
+   curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_slm/policy/daily-snapshots"
+   # Write the ILM policies filebeat and metricbeat again without wait_for_snapshot, or with
+   # the delete phase you want, for example:
+   curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
+     "https://localhost:9200/_ilm/policy/filebeat" -d '{"policy": {"phases": {
+       "hot": {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "10gb"}}},
+       "delete": {"min_age": "30d", "actions": {"delete": {}}}}}}'
+   curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/mip-snapshots"
+   ```
+
+The volumes and the snapshots in them stay: the claims are kept, and the admission policy refuses to delete them.
 
 ### Restore from the copy
 
@@ -396,10 +400,10 @@ stage() {  # stage <job name> NAME=VALUE...
 
    Elasticsearch reads the highest generation `index-N`. If snapshots were deleted in the repository, the newest generations no longer list them: pick the last generation from before the deletion.
 
-2. Stage the lineage up to that generation. The job checks that the generation exists and that the copy fits on the repository volume; if it does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
+2. Stage that lineage up to that generation. With `MAX_GENERATION`, set `LINEAGE` too: a copy run can switch the current lineage between the two jobs. The job checks that the generation exists and that the copy fits on the repository volume; if it does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
 
    ```bash
-   stage stage-1 MAX_GENERATION=41
+   stage stage-1 LINEAGE=<lineage> MAX_GENERATION=41
    kubectl -n elastic-system logs -f job/stage-1
    ```
 

@@ -379,16 +379,29 @@ def main() -> int:
     except Exception as error:
         write_view({"error": f"cannot read the settings: {error}"})
         raise
-    if lock_copy_volume() is None:
-        # Before the lease: this job must not touch the repository settings.
+    restarted = VIEW_FILE.exists()
+    lock = lock_copy_volume()
+    if lock is None and restarted:
+        # This container restarted, and this pod owns the view. A stage job may hold the lock
+        # for a moment before it fails on the lock of the copy container: try again, and
+        # close the view at the end in any case.
+        for _ in range(12):
+            time.sleep(5)
+            if stopping or (lock := lock_copy_volume()) is not None:
+                break
+        if lock is None:
+            print(
+                "The copy volume is still locked; the view is closed at the end anyway"
+            )
+    elif lock is None:
+        # Another Job: this one must not touch the repository settings.
         message = "another copy or stage job uses the copy volume"
-        if not VIEW_FILE.exists():
-            write_view({"error": message})
+        write_view({"error": message})
         print(f"No view of the repository: {message}", file=sys.stderr)
         while not stopping:
             time.sleep(1)
         return 1
-    if VIEW_FILE.exists():
+    if restarted:
         # This container restarted: the view is open already.
         view = json.loads(VIEW_FILE.read_text())
     else:

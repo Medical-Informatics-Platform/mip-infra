@@ -3,6 +3,10 @@
 # eck-platform-health), applied by hand after the first sync of eck-stack. Without it the job
 # fails and sends nothing.
 #
+# The names are those of the Helm release eck and of the default values: elasticsearch.name
+# (elasticsearch-sample). With other values, change the names here too; a check that the RBAC
+# does not cover is reported as failed, the others still run.
+#
 # Read only, and nothing secret: nodes, namespaces, EndpointSlices (the ready controllers of
 # the federations), the Submariner Gateway and Endpoint objects (the remote clusters), and the
 # Elasticsearch resource (its health). The only write is the state ConfigMap of the job.
@@ -48,6 +52,11 @@ rules:
   - apiGroups: [elasticsearch.k8s.elastic.co]
     resources: [elasticsearches]
     resourceNames: [elasticsearch-sample]
+    verbs: [get]
+  # The last successful runs of the lifecycle and copy jobs.
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    resourceNames: [eck-lifecycle, eck-snapshot-copy]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1

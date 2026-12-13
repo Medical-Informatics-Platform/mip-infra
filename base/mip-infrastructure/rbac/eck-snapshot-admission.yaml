@@ -11,7 +11,7 @@
 # the namespace elastic-system stays stuck on them. To delete one on purpose, delete the binding
 # eck-snapshot-claims first, and apply this file again after.
 # The names are the defaults of lifecycle.repositoryVolume.claimName and
-# lifecycle.copy.volume.claimName.
+# lifecycle.copy.volume.claimName: with other names, change them here too.
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicy
 metadata:

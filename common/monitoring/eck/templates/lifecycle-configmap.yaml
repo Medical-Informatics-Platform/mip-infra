@@ -28,6 +28,10 @@ lease for a manual one (files/lifecycle.py). */}}
   "user" $cp.user.name
   "labels" (dict "app.kubernetes.io/name" (printf "%s-snapshot-copy" .Release.Name) "app.kubernetes.io/component" "repository-view") }}
 {{- $ph := .Values.platformHealth }}
+{{- $cronJobs := list (dict "name" (printf "%s-lifecycle" .Release.Name) "maxHours" $ph.maxHoursWithoutSuccess.lifecycle) }}
+{{- if $cp.enabled }}
+{{- $cronJobs = append $cronJobs (dict "name" (printf "%s-snapshot-copy" .Release.Name) "maxHours" $ph.maxHoursWithoutSuccess.copy) }}
+{{- end }}
 {{- $platformHealth := dict
   "namespace" $esNs
   "source" (printf "%s-platform-health in %s" .Release.Name $esNs)
@@ -37,6 +41,7 @@ lease for a manual one (files/lifecycle.py). */}}
   "federationLabel" $ph.federationLabel
   "controllerService" $ph.controllerService
   "submarinerNamespace" $ph.submarinerNamespace
+  "cronJobs" $cronJobs
   "teams" (and .Values.alertNotifier.enabled ($teams.enabled | default false)) }}
 {{- $config := dict
   "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)

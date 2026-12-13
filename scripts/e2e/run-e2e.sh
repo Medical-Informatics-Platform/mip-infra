@@ -587,8 +587,10 @@ run_job() {
     condition=failed
     shift
   fi
+  # Without the owner reference: the CronJob would delete a finished test Job as soon as a
+  # scheduled run passes its history limit, before its log is read.
   manifest=$(kubectl -n elastic-system create job --from="cronjob/$cronjob" "$job" \
-    --dry-run=client -o yaml)
+    --dry-run=client -o yaml | yq 'del(.metadata.ownerReferences)')
   for pair in "$@"; do
     manifest=$(NAME="${pair%%=*}" VALUE="${pair#*=}" yq \
       '(.spec.template.spec.containers[0].env[] | select(.name == strenv(NAME))).value = strenv(VALUE)' \

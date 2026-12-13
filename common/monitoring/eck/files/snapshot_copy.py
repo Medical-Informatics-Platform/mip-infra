@@ -342,7 +342,16 @@ def staging(repository: str) -> int:
     action = os.environ.get("ACTION", "stage")
     base = COPY_ROOT / repository
     lineage = os.environ.get("LINEAGE") or read_current(base)
-    target = REPOSITORY_ROOT / os.environ["STAGING_DIRECTORY"]
+    staging_name = os.environ["STAGING_DIRECTORY"]
+    if (
+        not staging_name
+        or staging_name == repository
+        or "/" in staging_name
+        or staging_name.startswith(".")
+    ):
+        print(f"The staging directory {staging_name!r} is not allowed", file=sys.stderr)
+        return 2
+    target = REPOSITORY_ROOT / staging_name
     # The lock of the sidecar of the copy job, and the lock of its copy container, which the
     # copy container holds for the whole copy, also while the sidecar restarts. Every action
     # takes them, so no two stage jobs, and no stage and copy job, run at once.
@@ -365,10 +374,15 @@ def staging(repository: str) -> int:
 
 
 def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> int:
+    marker = target.with_name(target.name + ".lineage")
     if action == "clear":
+        # Only a directory that the stage job wrote, with its marker, or an empty one.
+        if target.exists() and any(target.iterdir()) and not marker.exists():
+            print(f"{target} has no staging marker: not deleted", file=sys.stderr)
+            return 1
         if target.exists():
             shutil.rmtree(target)
-        target.with_name(target.name + ".lineage").unlink(missing_ok=True)
+        marker.unlink(missing_ok=True)
         print(f"Deleted {target}")
         return 0
     if lineage is None or not (base / lineage).is_dir():
@@ -388,13 +402,17 @@ def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> 
 
     value = os.environ.get("MAX_GENERATION", "")
     max_generation = int(value) if value else None
+    if max_generation is not None and not os.environ.get("LINEAGE"):
+        # A generation number means something only in one lineage, and a copy run can switch
+        # the current lineage between the list and the stage job.
+        print("Set LINEAGE together with MAX_GENERATION", file=sys.stderr)
+        return 2
     source_files = walk(source)
     if max_generation is not None and Path(f"index-{value}") not in source_files:
         print(f"The copy has no index-{value} in {lineage}", file=sys.stderr)
         return 1
     # The lineage in the staging directory, in a file next to it: index-N names repeat across
     # lineages, so a staging directory of another lineage cannot be reused.
-    marker = target.with_name(target.name + ".lineage")
     staged = marker.read_text().strip() if marker.exists() else None
     if target.exists() and any(target.iterdir()) and staged != lineage:
         print(

@@ -253,17 +253,23 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
     message = teams.text(
         f"Elasticsearch backups ({config['source']})", header, problems
     )
-    try:
-        post_to_teams(url, message)
-    except (urllib.error.URLError, OSError) as error:
-        # The state is not saved: the next run sends again.
-        print(f"Cannot send to Teams: {error}", file=sys.stderr)
-        return
-    print("Sent to Teams")
+    # The state first: a message whose state is not saved would get no resolved message.
     try:
         save_state(es, {"problems": keys, "sentAt": now})
     except Exception as error:
-        print(f"Cannot save the last message sent: {error}", file=sys.stderr)
+        print(f"Cannot save the message, nothing sent: {error}", file=sys.stderr)
+        return
+    try:
+        post_to_teams(url, message)
+    except (urllib.error.URLError, OSError) as error:
+        print(f"Cannot send to Teams: {error}", file=sys.stderr)
+        try:
+            # Back to the last message really sent: the next run sends again.
+            save_state(es, state)
+        except Exception as undo:
+            print(f"Cannot undo the state ({undo}): the daily reminder sends it")
+        return
+    print("Sent to Teams")
 
 
 def check(es: Elasticsearch, config: dict) -> Problems:

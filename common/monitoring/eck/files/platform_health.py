@@ -15,6 +15,9 @@ Problems:
   federation is down, or cannot be reached. Skipped where Submariner is not installed.
 - elasticsearch: the health that ECK reports for the Elasticsearch resource is red or unknown.
   The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself.
+- cronjob:<name>: the lifecycle or the copy CronJob has had no successful run for a time: it
+  fails, cannot reach Elasticsearch, or cannot start.
+- check:<name>: a check failed, for example because the RBAC does not cover a renamed object.
 
 A problem is reported when it has lasted graceMinutes. The state, when each problem was first
 seen and which problems were sent to Teams, is in the ConfigMap <release>-platform-health-state.
@@ -29,6 +32,7 @@ import sys
 import time
 import urllib.error
 import urllib.parse
+from datetime import datetime
 from pathlib import Path
 
 import teams
@@ -180,6 +184,44 @@ def save_state(kube: Kubernetes, config: dict, state: dict) -> None:
         )
 
 
+def check_cronjobs(kube: Kubernetes, config: dict) -> Problems:
+    """The lifecycle and copy jobs, seen from outside Elasticsearch: a CronJob without a
+    successful run for maxHours, since its last success or since it was created. Covers a job
+    that fails, cannot reach Elasticsearch, or cannot start."""
+    problems = {}
+    now = time.time()
+    for watch in config["cronJobs"]:
+        name = watch["name"]
+        job = get(
+            kube,
+            f"/apis/batch/v1/namespaces/{config['namespace']}/cronjobs/{name}",
+            missing_ok=True,
+        )
+        if job is None:
+            # Turned off in the values.
+            continue
+        success = (job.get("status") or {}).get("lastSuccessfulTime")
+        since = datetime.fromisoformat(success or job["metadata"]["creationTimestamp"])
+        hours = (now - since.timestamp()) / 3600
+        if hours > watch["maxHours"]:
+            problems[f"cronjob:{name}"] = (
+                f"the CronJob {name} has not succeeded for {hours:.0f} hours"
+                if success
+                else f"the CronJob {name} has not succeeded in the {hours:.0f} hours since"
+                " it was created"
+            ) + ": see its Jobs and their logs"
+    return problems
+
+
+CHECKS = {
+    "nodes": lambda kube, config: check_nodes(kube),
+    "federations": check_federations,
+    "remote clusters": check_remote_clusters,
+    "Elasticsearch": check_elasticsearch,
+    "CronJobs": check_cronjobs,
+}
+
+
 def main() -> int:
     # As PID 1 the container gets no default SIGTERM handling.
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
@@ -189,16 +231,18 @@ def main() -> int:
     try:
         kube = Kubernetes()
         state = load_state(kube, config)
-        problems = (
-            check_nodes(kube)
-            | check_federations(kube, config)
-            | check_remote_clusters(kube, config)
-            | check_elasticsearch(kube, config)
-        )
     except (CheckError, KubernetesError, OSError, ValueError, KeyError) as error:
-        # Without the API nothing can be checked or remembered: report only, every run.
+        # Without the API, or without the state, nothing can be remembered: report only.
         print(f"PROBLEM: the platform health job failed: {error}", file=sys.stderr)
         return 1
+    problems: Problems = {}
+    for name, check in CHECKS.items():
+        # One failing check, for example a name that the RBAC does not cover, does not hide
+        # the results of the others.
+        try:
+            problems |= check(kube, config)
+        except (CheckError, KubernetesError, KeyError, ValueError) as error:
+            problems[f"check:{name}"] = f"the {name} check failed: {error}"
 
     first_seen = {key: state.get("firstSeen", {}).get(key, now) for key in problems}
     grace = config["graceMinutes"] * 60
@@ -213,27 +257,32 @@ def main() -> int:
         )
 
     keys = sorted(reported)
+    old = {"sent": state.get("sent", []), "sentAt": state.get("sentAt", 0)}
+    header = teams.decide(old["sent"], old["sentAt"], keys, now)
+    url = teams.webhook() if config.get("teams") else ""
+    send = bool(header and url)
     new_state = {
         "firstSeen": first_seen,
-        "sent": state.get("sent", []),
-        "sentAt": state.get("sentAt", 0),
+        **({"sent": keys, "sentAt": now} if send else old),
     }
-    header = teams.decide(state.get("sent", []), state.get("sentAt", 0), keys, now)
-    url = teams.webhook() if config.get("teams") else ""
-    if header and url:
+    # The state first: a message whose state is not saved would get no resolved message.
+    try:
+        save_state(kube, config, new_state)
+    except (CheckError, KubernetesError) as error:
+        print(f"PROBLEM: {error}; nothing sent", file=sys.stderr)
+        return 1
+    if send:
         title = f"Platform health ({config['source']})"
         try:
             teams.post(url, teams.text(title, header, reported))
             print("Sent to Teams")
-            new_state.update(sent=keys, sentAt=now)
         except (urllib.error.URLError, OSError) as error:
-            # The state keeps the last message sent: the next run sends again.
             print(f"Cannot send to Teams: {error}", file=sys.stderr)
-    try:
-        save_state(kube, config, new_state)
-    except (CheckError, KubernetesError) as error:
-        print(f"PROBLEM: {error}", file=sys.stderr)
-        return 1
+            try:
+                # Back to the last message really sent: the next run sends again.
+                save_state(kube, config, {"firstSeen": first_seen, **old})
+            except (CheckError, KubernetesError) as undo:
+                print(f"Cannot undo the state ({undo}): the daily reminder sends it")
     if reported:
         return 1
     print("Platform health: OK")
