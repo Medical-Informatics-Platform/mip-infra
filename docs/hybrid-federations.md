@@ -212,7 +212,15 @@ token.
 ## Remove a remote node
 
 1. Remove the worker and Submariner on the node, or reset the node.
-2. On the central cluster, run `revoke-remote.sh CLUSTER_ID=<id>`.
+2. On the central cluster, run `revoke-remote.sh CLUSTER_ID=<id>`. It also deletes the
+   Submariner Endpoint of the node. Until then, the platform health job reports the node as
+   down to Teams (`common/monitoring/eck/README.md`, "Platform alerts"). Check that the copy on
+   the central cluster is gone:
+
+   ```bash
+   kubectl -n submariner-operator get endpoints.submariner.io -l submariner-io/clusterID=<id>
+   ```
+
 3. Remove the entry of the node from `remote-networks.yaml`, and its `ipBlock`s from
    `submariner-policies/network-policy.yaml`.
 

@@ -1,0 +1,85 @@
+---
+# Role of the snapshot copy job of the ECK chart (common/monitoring/eck, CronJob
+# eck-snapshot-copy), applied by hand. Its sidecar takes a VolumeSnapshot of the repository
+# volume and the job copies from it (lifecycle.copy.mode snapshot or auto). Without this Role,
+# mode auto makes the repository read-only during the copy.
+#
+# VolumeSnapshots in elastic-system only: the job cannot create a claim from them, or read a
+# Secret or a pod. The admission policy below limits it to its own VolumeSnapshots of the
+# repository claim.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: eck-snapshot-copy
+  namespace: elastic-system
+rules:
+  - apiGroups: [snapshot.storage.k8s.io]
+    resources: [volumesnapshots]
+    verbs: [get, list, create, delete]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: eck-snapshot-copy
+  namespace: elastic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: eck-snapshot-copy
+subjects:
+  - kind: ServiceAccount
+    name: eck-snapshot-copy
+    namespace: elastic-system
+---
+# The Role allows all VolumeSnapshots in elastic-system: RBAC cannot select by label or
+# source. This policy narrows it for the copy job (Kubernetes 1.30 or later): it may create
+# only VolumeSnapshots of the claim elasticsearch-snapshots with its label, and delete only
+# VolumeSnapshots with its label.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: eck-snapshot-copy-volumesnapshots
+spec:
+  # A CEL error or an unavailable policy denies the request rather than letting it through.
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: elastic-system
+    resourceRules:
+      - apiGroups: [snapshot.storage.k8s.io]
+        apiVersions: ['*']
+        operations: [CREATE, UPDATE, DELETE]
+        resources: [volumesnapshots]
+  matchConditions:
+    - name: copy-job
+      expression: request.userInfo.username == 'system:serviceaccount:elastic-system:eck-snapshot-copy'
+  variables:
+    - name: snapshot
+      expression: 'request.operation == "DELETE" ? oldObject : object'
+    - name: labelled
+      expression: >-
+        has(variables.snapshot.metadata.labels) &&
+        variables.snapshot.metadata.labels.exists(key, key == 'app.kubernetes.io/name')
+        &&
+        variables.snapshot.metadata.labels['app.kubernetes.io/name'] == 'eck-snapshot-copy'
+  validations:
+    - expression: variables.labelled
+      message: The copy job may only use VolumeSnapshots with the label app.kubernetes.io/name=eck-snapshot-copy.
+    - expression: >-
+        request.operation == 'DELETE' ||
+        (has(object.spec.source.persistentVolumeClaimName) &&
+        object.spec.source.persistentVolumeClaimName == 'elasticsearch-snapshots')
+      message: The copy job may only take VolumeSnapshots of the claim elasticsearch-snapshots.
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: eck-snapshot-copy-volumesnapshots
+spec:
+  policyName: eck-snapshot-copy-volumesnapshots
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: elastic-system

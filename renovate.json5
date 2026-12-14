@@ -106,7 +106,7 @@
       description: 'Annotated version/tag keys in ECK Helm values',
       managerFilePatterns: ['/^common/monitoring/eck/values\\.yaml$/'],
       matchStrings: [
-        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*(?:version|tag): (?<currentValue>\\S+)',
+        '# renovate: datasource=(?<datasource>\\S+) depName=(?<depName>\\S+)\\n\\s*(?:version|tag): (?<currentValue>[^\\s@]+)(?:@(?<currentDigest>sha256:[a-f0-9]+))?',
       ],
     },
     // CI tool binaries: version + SHA256 checksum bumped together.
@@ -167,6 +167,28 @@
     { matchDepNames: ['mip-examples'], minimumReleaseAge: null },
     // Elastic stack moves in lockstep: operator + ES/Kibana/Beats + notifier in one PR.
     { matchFileNames: ['common/monitoring/eck/values.yaml'], groupName: 'elastic-stack' },
+    // The Python image of the ECK lifecycle jobs is not part of the stack: its own PR, patch
+    // updates only. A new Python minor can change what the scripts rely on: test it and update
+    // it by hand.
+    {
+      matchFileNames: ['common/monitoring/eck/values.yaml'],
+      matchPackageNames: ['python'],
+      groupName: 'eck python image',
+    },
+    {
+      matchFileNames: ['common/monitoring/eck/values.yaml'],
+      matchPackageNames: ['python'],
+      matchUpdateTypes: ['major', 'minor'],
+      enabled: false,
+    },
+    // The Elastic stack stays on 8.x: minor and patch updates only. A new major needs the external
+    // ECK operator upgraded first; move by hand (common/monitoring/eck/README.md, "Stack version
+    // upgrades").
+    {
+      matchPackageNames: ['docker.elastic.co/elasticsearch/elasticsearch'],
+      matchUpdateTypes: ['major'],
+      enabled: false,
+    },
     // exareme2 baseline: chart SHA (Application yaml) + exaflow_images.version (values) in one PR.
     {
       matchPackageNames: ['madgik/exaflow'],

@@ -1,0 +1,75 @@
+---
+# RBAC of the platform health job of the ECK chart (common/monitoring/eck, CronJob
+# eck-platform-health), applied by hand after the first sync of eck-stack. Without it the job
+# fails and sends nothing.
+#
+# The names are those of the Helm release eck and of the default values: elasticsearch.name
+# (elasticsearch-sample). With other values, change the names here too; a check that the RBAC
+# does not cover is reported as failed, the others still run.
+#
+# Read only, and nothing secret: nodes, namespaces, EndpointSlices (the ready controllers of
+# the federations), the Submariner Gateway and Endpoint objects (the remote clusters), the
+# Elasticsearch resource (its health) and the lifecycle CronJobs (their last success). The only
+# write is the state ConfigMap of the job.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: eck-platform-health
+rules:
+  - apiGroups: ['']
+    resources: [nodes, namespaces]
+    verbs: [list]
+  - apiGroups: [discovery.k8s.io]
+    resources: [endpointslices]
+    verbs: [list]
+  - apiGroups: [submariner.io]
+    resources: [gateways, endpoints]
+    verbs: [list]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: eck-platform-health
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: eck-platform-health
+subjects:
+  - kind: ServiceAccount
+    name: eck-platform-health
+    namespace: elastic-system
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: eck-platform-health
+  namespace: elastic-system
+rules:
+  - apiGroups: ['']
+    resources: [configmaps]
+    resourceNames: [eck-platform-health-state]
+    verbs: [get, patch]
+  # The health that ECK reports for the Elasticsearch cluster.
+  - apiGroups: [elasticsearch.k8s.elastic.co]
+    resources: [elasticsearches]
+    resourceNames: [elasticsearch-sample]
+    verbs: [get]
+  # The last successful runs of the lifecycle and copy jobs.
+  - apiGroups: [batch]
+    resources: [cronjobs]
+    resourceNames: [eck-lifecycle, eck-snapshot-copy]
+    verbs: [get]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: eck-platform-health
+  namespace: elastic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: eck-platform-health
+subjects:
+  - kind: ServiceAccount
+    name: eck-platform-health
+    namespace: elastic-system

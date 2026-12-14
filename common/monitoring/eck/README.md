@@ -3,11 +3,13 @@
 This directory contains the ECK Helm chart. It targets managed RKE2 clusters where the Elastic Cloud on Kubernetes (ECK) operator already runs (Rancher installs it under `kube-system`); our resources are deployed in their own `elastic-system` namespace per platform policy. By default the chart provisions:
 
 - A three-node Elasticsearch cluster plus Kibana.
+- Retention and backups: ILM and snapshot policies, a daily copy of the snapshots, and their health checks ([Retention and backups](#retention-and-backups)).
+- A Teams alert when a node, a federation, Elasticsearch or a lifecycle job is down ([Platform alerts](#platform-alerts)).
 
 Optional components (disabled by default):
 
 - Filebeat and Metricbeat DaemonSets that forward cluster logs and metrics.
-- The eck-notifier CronJob that pushes Kibana alert summaries to Microsoft Teams and Cisco Webex.
+- The eck-notifier CronJob that sends Kibana alerts to Microsoft Teams.
 
 ## Prerequisites
 
@@ -16,6 +18,19 @@ Optional components (disabled by default):
 - ECK operator running cluster-wide.
   > **Note regarding the ECK Operator**: This chart does **not** install the operator because doing so requires cluster-admin privileges that shouldn't be granted to this standard monitoring deployment. If your hosting provider (like Rancher) already provides it, you are good to go. Otherwise, you must install the `common/elastic-operator` chart and its privileged namespace manually or include it in your infrastructure overlays before deploying this monitoring stack.
 - Default StorageClass compatible with the sample workloads (defaults assume `ceph-corbo-rbd-hdd-retain` for Elasticsearch data and Beat state; 50Gi per ES node).
+- A ReadWriteMany storage class for the snapshot repository (default `ceph-corbo-cephfs-retain`, 500Gi), and a storage class for its copy (default `ceph-corbo-rbd-hdd-retain`, 500Gi). See [Retention and backups](#retention-and-backups).
+- Kubernetes 1.30 or later, for the native sidecar of the copy job and the admission policies.
+- Three files applied by hand after the first sync, when `elastic-system` exists:
+  - `eck-snapshot-admission.yaml`: refuses to delete the snapshot claims ([The repository volume](#the-repository-volume));
+  - `eck-platform-health-rbac.yaml`: the RBAC of the platform health job ([Platform alerts](#platform-alerts));
+  - `eck-snapshot-copy-rbac.yaml`, optional: lets the copy job use a CephFS snapshot, together with a VolumeSnapshotClass for the CephFS driver ([Copy of the repository](#copy-of-the-repository)).
+
+  ```bash
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+  ```
+
 - Namespace prepared for Beats hostPath mounts (needed only if Beats are enabled and Pod Security Admission is enforced). Argo-managed installs via `common/monitoring/eck-stack.yaml` apply these labels automatically. For direct Helm installs, prepare the namespace manually:
 
   ```bash
@@ -26,7 +41,7 @@ Optional components (disabled by default):
     pod-security.kubernetes.io/warn=privileged --overwrite
   ```
 
-- Secret `eck-eck-notifier-secrets` populated with Elasticsearch credentials plus Teams/Webex settings (required only if `alertNotifier.enabled=true`, see [Alert notifier configuration](#alert-notifier-configuration)).
+- Secret `eck-eck-notifier-secrets` with the Elasticsearch credentials and the Teams webhook, only with `alertNotifier.enabled=true` (see [Alert notifier configuration](#alert-notifier-configuration)).
 - When Beats are enabled, apply the manual RBAC manifest (the chart does not template Beat RBAC resources):
 
   ```bash
@@ -54,12 +69,16 @@ All knobs live in `values.yaml`. Common overrides:
 
 - `elasticsearch.*` – adjust resources, replica count, or the StorageClass. Default data volume is `50Gi` on `ceph-corbo-rbd-hdd-retain` (block storage; avoid CephFS for ES data).
 - `kibana.ingress.*` – enable ingress, set hosts/TLS, or keep using port-forward.
-- `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`, with ILM rollover at 7d/5GB and delete after 14d. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s with the same ILM policy. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi).
-- `alertNotifier.*` – enable notifier mode, then change the Cron schedule, PVC behaviour, secret names/keys, or Teams/Webex delivery. Note: the notifier PVC default `storageClassName` is `ceph-corbo-cephfs`.
+- `observability.filebeat.*` / `observability.metricbeat.*` – enable and tune the DaemonSets. Filebeat keeps only namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver plus federation pod metrics every 60s. Both use Generic Ephemeral Volumes for their `data` mounts by default (`ceph-corbo-rbd-hdd-retain` at 2Gi). Their retention is set by `lifecycle.*`, see [Retention and backups](#retention-and-backups).
+- `lifecycle.*` – how long data stays searchable, the snapshot schedule and retention, the health checks, the snapshot repository volume and its copy.
+- `platformHealth.*` – the Teams alert when a node, a federation, Elasticsearch or a lifecycle job is down.
+- `alertNotifier.*` – turn the notifier on, and set its schedule, its state volume and its Secret. The state volume uses `ceph-corbo-cephfs` by default.
+
+The storage class of the Elasticsearch data volumes cannot change in place. To change it, or to replace full disks, delete the Elasticsearch PVCs, and usually the Elasticsearch CR, so that ECK creates new volumes.
 
 ## Alert notifier configuration
 
-The chart bundles the `alertNotifier` CronJob so Kibana alerts arrive in Microsoft Teams or Cisco Webex. Adjust the schedule, outputs, and credentials through values. A minimal override file could look like:
+The `alertNotifier` CronJob sends Kibana alerts to Microsoft Teams. Its schedule and credentials come from the values. A minimal override file:
 
 ```yaml
 # alert-notifier-values.yaml
@@ -73,12 +92,6 @@ alertNotifier:
     skipVerify: true
   teams:
     enabled: true
-  webex:
-    enabled: true
-    roomId: ""          # leave empty to pull from the secret
-    personEmail: ""
-    tokenKey: webexBotToken
-    roomIdKey: webexRoomId
   secret:
     create: false
     name: eck-eck-notifier-secrets
@@ -107,7 +120,7 @@ helm upgrade --install eck common/monitoring/eck -f alert-notifier-values.yaml \
 
 ### Secret
 
-Populate the notifier secret so the CronJob can talk to Elasticsearch and your chat tools:
+The notifier reads Elasticsearch and posts to Teams with the credentials in this Secret:
 
 ```bash
 kubectl create secret generic eck-eck-notifier-secrets \
@@ -115,12 +128,10 @@ kubectl create secret generic eck-eck-notifier-secrets \
   --from-literal=es-url=https://elasticsearch-sample-es-http.elastic-system.svc:9200 \
   --from-literal=es-user=elastic \
   --from-literal=es-pass="<elastic-password>" \
-  --from-literal=teams-webhook="https://outlook.office.com/webhook/..." \
-  --from-literal=webexBotToken="<webex-bot-token>" \
-  --from-literal=webexRoomId="Y2lzY29zcGFyazovL3VzL1JPT00v..."
+  --from-literal=teams-webhook="https://outlook.office.com/webhook/..."
 ```
 
-If you prefer direct Webex messages, leave `webexRoomId` empty and set `alertNotifier.webex.personEmail` instead. Whenever Elasticsearch rotates the `elastic` password, regenerate the secret:
+When the `elastic` password changes, create the Secret again:
 
 ```bash
 ES_PASS=$(kubectl get secret elasticsearch-sample-es-elastic-user \
@@ -133,8 +144,6 @@ kubectl create secret generic eck-eck-notifier-secrets \
   --from-literal=es-user=elastic \
   --from-literal=es-pass="$ES_PASS" \
   --from-literal=teams-webhook="https://outlook.office.com/webhook/..." \
-  --from-literal=webexBotToken="<webex-bot-token>" \
-  --from-literal=webexRoomId="Y2lzY29zcGFyazovL3VzL1JPT00v..." \
   --dry-run=client -o yaml | kubectl apply -f -
 ```
 
@@ -172,15 +181,255 @@ Then browse to `https://localhost:5601` (accept the self-signed cert warning) an
 
 ## Observability notes
 
-Filebeat autodiscovers pods via hints and forwards container logs **only** for namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver metrics cluster-wide and pod metrics only for those federation namespaces (60s period). Both ship with ILM: rollover at 7 days or 5GB primary shard, delete after 14 days. They are disabled by default in `values.yaml` and enabled for staging via `observability.*` in `common/monitoring/eck-stack.yaml`.
+Filebeat autodiscovers pods via hints and forwards container logs **only** for namespaces whose name contains `federation`. Metricbeat scrapes node/system/apiserver metrics cluster-wide and pod metrics only for those federation namespaces (60s period). They are disabled by default in `values.yaml` and enabled via `observability.*` in `common/monitoring/eck-stack.yaml`.
 
-Changing Elasticsearch `storageClassName` or replacing full disks requires deleting the Elasticsearch PVCs (and typically the Elasticsearch CR) so ECK can recreate volumes — volumeClaimTemplate storage class is immutable.
+## Platform alerts
+
+The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 minutes that the platform is up.
+
+| Problem | Seen as |
+| --- | --- |
+| A node is down | A node of the cluster is not Ready |
+| A federation is down | In a namespace with the label `mip.namespace-type=federation`, the Service `exaflow-controller-service` has no ready endpoint. The readiness probe of the controller, `/healthcheck`, fails when the controller cannot reach its workers, local or remote |
+| A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
+| Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown |
+| A lifecycle job does not run | The CronJob `eck-lifecycle` has had no successful run for 3 hours, or `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`), or the CronJob is missing. This covers a job that fails, cannot reach Elasticsearch, or cannot start |
+
+A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). The job log lists it, and the job fails. With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, it also goes to the Teams webhook of the alert notifier, as described for the [lifecycle job](#the-lifecycle-job).
+
+Two reports are false alarms:
+
+- a new federation whose controller is not deployed yet;
+- a remote node that was shut down for good without `revoke-remote.sh`, as its Submariner Endpoint stays. Remove it as in [hybrid-federations.md](../../../docs/hybrid-federations.md#remove-a-remote-node).
+
+The job reads only the Kubernetes API, so it works when Elasticsearch is down. Its state is the ConfigMap `eck-platform-health-state`. It needs the RBAC in [`eck-platform-health-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml), applied by hand. That file names the objects of the release `eck` with the default values; change them there if you change them in the values. A check that the RBAC does not cover is reported as failed, and the others still run. With `platformHealth.enabled` off, nothing reports an Elasticsearch that is down or a lifecycle job that does not run.
+
+## Retention and backups
+
+Logs and metrics are kept for one year: the last 30 days in Elasticsearch, where they can be searched, and all of them in daily snapshots.
+
+| Part | Setting | Value |
+| --- | --- | --- |
+| ILM policies `filebeat` and `metricbeat` | `lifecycle.rollover`, `lifecycle.onlineDays` | A new index every day or at 10 GB per primary shard. Deleted 30 days after rollover, and only after a snapshot holds it |
+| Snapshot policy `daily-snapshots` | `lifecycle.snapshots` | Every day at 01:30 UTC, indices `filebeat-*` and `metricbeat-*`. A snapshot is deleted after 365 days; at least 30 are kept |
+| Snapshot repository `mip-snapshots` | `lifecycle.repositoryVolume` | The directory `mip-snapshots` on the volume `elasticsearch-snapshots`, 500Gi on `ceph-corbo-cephfs-retain` (ReadWriteMany). Every Elasticsearch node mounts it at `/usr/share/elasticsearch/snapshots` |
+| Copy of the repository | `lifecycle.copy` | The volume `elasticsearch-snapshots-copy`, 500Gi on `ceph-corbo-rbd-hdd-retain`. Daily at 04:30 UTC |
+| Health checks | `lifecycle.health` | Every hour, by the CronJob `eck-lifecycle` |
+
+An index leaves Elasticsearch 30 days after rollover, and the snapshots that hold it stay for 365 days more. So every day of data can be restored for at least one year. The CronJobs run in UTC (`lifecycle.timeZone`).
+
+### The lifecycle job
+
+The CronJob `eck-lifecycle` (`files/lifecycle.py`) runs every hour. It writes the repository and the three policies through the Elasticsearch API when they are missing or differ from the values. Every difference counts, an added phase too, so a policy changed by hand is written back. The Beats do not write their ILM policy (`setup.ilm.overwrite: false`).
+
+Then it checks that:
+
+- the last snapshot did not fail, and the last successful one is less than 36 hours old;
+- the last successful copy is less than 36 hours old;
+- no index has waited more than 48 hours for a snapshot, and ILM shows no error;
+- no Elasticsearch node uses more than 80% of its disk;
+- the indicators `disk`, `ilm`, `slm` and `repository_integrity` of the Elasticsearch health report are green.
+
+A failed check fails the job, and its log lists the problems: `kubectl -n elastic-system logs job/<job>`. Argo CD is no reliable signal: it shows a CronJob as Degraded only when a run fails after a successful one. The platform health job reports a lifecycle job that does not run ([Platform alerts](#platform-alerts)).
+
+With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the problems go to the Teams webhook of the [alert notifier](#alert-notifier-configuration): when they change, once a day while they last, and once when they are resolved. The job mounts only the webhook key of the notifier Secret. It keeps the last message in the index `eck-lifecycle-state`. A message is saved as pending before it is sent and confirmed after. When Teams or the state cannot be reached, it is sent again at the next runs until it is confirmed, so it can come more than once. A problem that clears before its message gets through shows up only in the resolved message. When the state cannot be read, as when Elasticsearch is down, the job sends nothing, and the platform health job reports the outage.
+
+### Users
+
+The jobs log in as file-realm users, not as `elastic`. ECK creates them from the Secrets `eck-lifecycle-user` and `eck-snapshot-copy-user`; the chart generates their passwords once.
+
+| User | Used by | Can |
+| --- | --- | --- |
+| `eck-lifecycle` | The lifecycle job | Write the repository, the snapshot policy and the ILM policies. Take snapshots (`create_snapshot`), manage the indices `filebeat-*` and `metricbeat-*` (`manage`), read the cluster health. Write the index `eck-lifecycle-state`, read `eck-snapshot-copy-state` |
+| `eck-snapshot-copy` | The sidecar of the copy job | Read and write the repository settings, to make the repository read-only. Write the index `eck-snapshot-copy-state` |
+
+ILM and SLM act with the privileges of the user who last wrote their policy: hence `create_snapshot` for the scheduled snapshots, and `manage` for rollover and delete.
+
+Neither user can delete a repository or a snapshot, read documents, or manage users. Through its policies, `eck-lifecycle` can still delete Beats indices or shorten the retention; the snapshots and the copy protect against that. Elasticsearch has no privilege for a single repository, so `eck-snapshot-copy` can register other repositories too; the lifecycle job writes `mip-snapshots` back within an hour.
+
+### The repository volume
+
+The repository volume holds the only copy of older data in Elasticsearch. Helm and Argo CD never delete it (`helm.sh/resource-policy: keep`, `Prune=false,Delete=false`), and its storage class keeps the volume when the claim is deleted. When it gets full, increase `lifecycle.repositoryVolume.size`.
+
+The admission policy in [`eck-snapshot-admission.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-admission.yaml) refuses every delete of the claims `elasticsearch-snapshots` and `elasticsearch-snapshots-copy`. These are the default names; change them there if you change them in the values. Without the policy, Argo CD creates a deleted claim again at once, with a new, empty volume, as soon as the pods that use it stop. To delete a claim on purpose, delete the binding `eck-snapshot-claims` first.
+
+If a claim was deleted anyway, the old volume stays, Released. The copy keeps the snapshots of the old repository in an older lineage: restore them as in [Restore from the copy](#restore-from-the-copy), with `LINEAGE` set. To bind the old volume to the claim again, with Elasticsearch down meanwhile:
+
+1. An Argo CD administrator pauses automated sync of `eck-stack`, of its parent Application `common-monitoring`, and of the ApplicationSet `mip-infrastructure`; each turns it on again for the other.
+2. Delete the binding `eck-snapshot-claims`, then the new claim. The claim stays Terminating until no pod uses it: delete the Elasticsearch pods (repository claim) and any running copy or stage job (both claims).
+3. Make the old volume available, and create the claim again bound to it:
+
+   ```bash
+   kubectl get pv | grep elasticsearch-snapshots          # the old volume is Released
+   kubectl patch pv <volume> --type json -p '[{"op":"remove","path":"/spec/claimRef"}]'
+   # Create the claim as the chart renders it, with spec.volumeName: <volume>.
+   kubectl -n elastic-system get pvc <claim>              # Bound to <volume>
+   ```
+
+4. Apply `eck-snapshot-admission.yaml` again, and turn automated sync on again.
+
+### Commands
+
+Through a port-forward to `elasticsearch-sample-es-http` and with the `elastic` password ([Verifying the deployment](#verifying-the-deployment)):
+
+```bash
+# Snapshots, newest last
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/snapshots/mip-snapshots?v&s=end_epoch"
+
+# State of the policies
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_slm/stats?pretty"
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/filebeat-*,metricbeat-*/_ilm/explain?only_errors=true&pretty"
+
+# Take a snapshot now
+curl -sk -u "elastic:$ES_PASS" -X POST "https://localhost:9200/_slm/policy/daily-snapshots/_execute"
+```
+
+To search old data, restore its indices from a snapshot under a new name, and delete them when done. The restore drops the ILM policy of the indices (`ignore_index_settings`); otherwise ILM would delete them again after the next snapshot.
+
+```bash
+# Indices in one snapshot
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_snapshot/mip-snapshots/<snapshot>?pretty" | grep '"indices"' -A40
+
+# Restore the backing indices of one day as restored-<name>
+curl -sk -u "elastic:$ES_PASS" -X POST -H 'Content-Type: application/json' \
+  "https://localhost:9200/_snapshot/mip-snapshots/<snapshot>/_restore" -d '{
+    "indices": ".ds-filebeat-*-2026.03.14-*",
+    "include_global_state": false,
+    "ignore_index_settings": ["index.lifecycle.name"],
+    "rename_pattern": "(.+)",
+    "rename_replacement": "restored-$1"
+  }'
+
+# Delete them when done. Elasticsearch deletes indices by full name only, so list them first.
+# Restored backing indices are hidden, hence expand_wildcards=all.
+curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/indices/restored-*?h=index&expand_wildcards=all"
+curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/<index>,<index>"
+```
+
+The restored indices need free disk space in Elasticsearch, about as much as they had when they were online.
+
+### Copy of the repository
+
+Elasticsearch can change and delete everything in its repository, and so can anyone with the `elastic` password. The copy is out of their reach: it is on its own volume, and only the copy and stage CronJobs mount it. The pod of the copy job has two containers:
+
+- `view` (`files/snapshot_view.py`), a sidecar, opens a view of the repository that does not change during the copy, and closes it after. It logs in as `eck-snapshot-copy` and has a Kubernetes token. It mounts the copy read-only, only to lock it.
+- `copy` (`files/snapshot_copy.py`) copies from that view. It has no credentials and no token, and uses no network. It accepts a view only inside its read-only repository mount, so the sidecar cannot point it anywhere else.
+
+A copy made while Elasticsearch writes may not be restorable. Elastic supports two ways around that: copy an atomic snapshot of the file system, or stop all writes during the copy. `lifecycle.copy.mode` chooses:
+
+| Mode | View |
+| --- | --- |
+| `snapshot` | A VolumeSnapshot of the repository volume, which CephFS shows read-only in the directory `.snap` of the mounted volume. The repository is read-only for the few seconds it takes to create, so it holds no half-written file. It is deleted after the copy |
+| `readonly` | The repository is read-only during the whole copy. Snapshots and deletions that start then fail; the copy runs after the daily snapshot |
+| `auto` (default) | `snapshot` when the cluster can take one, `readonly` otherwise. The log of the `view` container says which |
+
+`snapshot` needs a VolumeSnapshotClass for the CephFS driver (the default class, or `lifecycle.copy.volumeSnapshotClassName`) and the Role in [`eck-snapshot-copy-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml), applied by hand. Check with `kubectl get volumesnapshotclasses`.
+
+How the sidecar opens and closes the view:
+
+- It locks the copy volume first: one copy or stage job at a time. A second job stops before it touches the repository.
+- It waits until no snapshot or deletion runs, then makes the repository read-only under a lease in its settings: the Job that holds it (`eck_copy_lease_holder`) and until when (`eck_copy_lease_until`, the job deadline plus 10 minutes). A retry pod of the same Job takes the lease over.
+- At the end, or at the job deadline of 12 hours (`lifecycle.copy.deadlineHours`, at most 47), it makes the repository writable again, then reports the time of a successful copy in the index `eck-snapshot-copy-state`.
+- If it is killed first, the lifecycle job ends the read-only state when the lease is over. A read-only repository without a lease, or with a lease longer than the deadline, is a problem in the health checks.
+
+The copy has one directory per repository lineage, `mip-snapshots/<uuid>`, named after the uuid of the repository. Only the `index-N` files of a repository have names that repeat. When the uuid changes (the repository volume was replaced or emptied), or an `index-N` has other content than in the copy (the volume was set back to an older state), the copy starts a new lineage: `<uuid>.2`, `<uuid>.3` and so on. The file `mip-snapshots/current` names the lineage in use.
+
+Each copy run:
+
+1. Stops if another copy run holds the lock `mip-snapshots/.lock`, a second guard next to the lock of the sidecar.
+2. Deletes from the current lineage the files older than 400 days that the repository no longer has. A file the repository still has is needed by a snapshot there. A data file is written when its index is first snapshot, and the last snapshot that holds it normally expires 30 + 365 days later. An old lineage is deleted as a whole when its newest file is 400 days old. The cleanup runs first, so a full copy volume can recover.
+3. Copies the files that the copy does not have, and never overwrites one. A snapshot deleted or changed in the repository therefore stays in the copy, with the older `index-N` generations that list it. Data files come first and generations last, so a run stopped at the deadline leaves no generation without its files; the next run continues. Each file is synced to disk before it gets its name.
+4. Skips `index.latest`, the only file Elasticsearch rewrites, and the `tests-*` directories of repository checks.
+5. Fails when a file or directory cannot be read, or when a file in the copy has another size than in the repository: Elasticsearch never rewrites a file, so that is damage.
+
+On the copy volume, the jobs use only the directory `mip-snapshots`. The log of a run shows the files deleted and copied, the number of snapshots, the range of generations and the size: `kubectl -n elastic-system logs job/<job> -c copy`.
+
+The copy is on the same Ceph cluster as Elasticsearch. It does not protect against the loss of that cluster, or against a Kubernetes administrator.
+
+### Turning lifecycle off
+
+`lifecycle.enabled: false` removes the CronJobs, the repository mount and the two users, but not what they wrote to Elasticsearch. The snapshot policy would then fail, and ILM would never delete, as `wait_for_snapshot` waits for a snapshot that no longer comes.
+
+1. Turn `lifecycle.enabled` off, and wait until Argo CD has removed the CronJob `eck-lifecycle`. Otherwise its next run writes everything back.
+2. With the `elastic` password, delete the snapshot policy, write the ILM policies again, and unregister the repository. ILM fails on the old policies, as their writer `eck-lifecycle` no longer exists.
+
+   ```bash
+   curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_slm/policy/daily-snapshots"
+   # The ILM policies filebeat and metricbeat without wait_for_snapshot, for example:
+   curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
+     "https://localhost:9200/_ilm/policy/filebeat" -d '{"policy": {"phases": {
+       "hot": {"actions": {"rollover": {"max_age": "1d", "max_primary_shard_size": "10gb"}}},
+       "delete": {"min_age": "30d", "actions": {"delete": {}}}}}}'
+   curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/mip-snapshots"
+   ```
+
+The volumes and their snapshots stay: the claims are kept, and the admission policy refuses to delete them.
+
+### Restore from the copy
+
+Elasticsearch never mounts the copy. For a restore, the suspended CronJob `eck-snapshot-stage` copies a lineage of the copy to the directory `restore-staging` next to the repository, which Elasticsearch sees at `/usr/share/elasticsearch/snapshots/restore-staging` without a restart. Nothing is written to the repository or to the copy.
+
+- The stage job takes the locks of the copy job: it fails while a copy job runs, and a copy job fails while it stages. Start it again later.
+- The file `restore-staging.lineage` names the staged lineage. To stage another lineage, clear the directory first.
+- Do one restore at a time: a clear deletes the staging directory of any restore.
+
+The job takes its settings from the environment of its container: `ACTION` (`list`, `stage` or `clear`), `LINEAGE` (empty: the current one) and `MAX_GENERATION` (empty: all). To start it with settings:
+
+```bash
+stage() {  # stage <job name> NAME=VALUE...
+  local manifest
+  manifest=$(kubectl -n elastic-system create job --from=cronjob/eck-snapshot-stage "$1" --dry-run=client -o yaml)
+  shift
+  for pair in "$@"; do
+    manifest=$(NAME=${pair%%=*} VALUE=${pair#*=} yq \
+      '(.spec.template.spec.containers[0].env[] | select(.name == strenv(NAME))).value = strenv(VALUE)' <<<"$manifest")
+  done
+  kubectl -n elastic-system apply -f - <<<"$manifest"
+}
+```
+
+1. List the lineages, and for a lineage its generations, each with its number of snapshots and the newest one:
+
+   ```bash
+   stage list-1 ACTION=list
+   kubectl -n elastic-system logs -f job/list-1
+   ```
+
+   Elasticsearch reads the highest generation `index-N`. If snapshots were deleted in the repository, the newest generations no longer list them: pick the last generation from before the deletion.
+
+2. Stage that lineage up to that generation. `MAX_GENERATION` needs `LINEAGE`, as a copy run can switch the current lineage between the two jobs. The job checks that the generation exists and that the copy fits on the repository volume; if not, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
+
+   ```bash
+   stage stage-1 LINEAGE=<lineage> MAX_GENERATION=41
+   kubectl -n elastic-system logs -f job/stage-1
+   ```
+
+3. When the stage job has ended, register the staged copy read-only and check it. The integrity check ends with `"result": "pass"`.
+
+   ```bash
+   curl -sk -u "elastic:$ES_PASS" -X PUT -H 'Content-Type: application/json' \
+     "https://localhost:9200/_snapshot/from-copy" -d '{
+       "type": "fs",
+       "settings": {"location": "/usr/share/elasticsearch/snapshots/restore-staging", "readonly": true}
+     }'
+   curl -sk -u "elastic:$ES_PASS" -X POST "https://localhost:9200/_snapshot/from-copy/_verify_integrity?pretty"
+   curl -sk -u "elastic:$ES_PASS" "https://localhost:9200/_cat/snapshots/from-copy?v"
+   ```
+
+4. Restore as above, with `from-copy` in place of `mip-snapshots`.
+
+5. Unregister the staged copy, then delete the staging directory:
+
+   ```bash
+   curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/from-copy"
+   stage clear-1 ACTION=clear
+   ```
 
 ## Stack version upgrades
 
 Keep Elasticsearch, Kibana, Filebeat, and Metricbeat on the same version. Do **not** jump from early 8.x straight to 9.x in one change.
 
-Supported path from this chart's current pin (`8.19.18`):
+The stack stays on `8.19.x`. Renovate proposes minor and patch updates only. Move to `9.x` by hand, in this order:
 
 1. Land and verify the stack on the latest `8.19.x` (cluster green, Argo Healthy).
 2. Upgrade the **external** ECK operator in `kube-system` (Rancher / `mip-tds-observability`) from `2.x` to `3.4.x`. This chart does not manage the operator (`operator.enabled: false`). ECK 2.x cannot manage Stack 9.
