@@ -77,12 +77,14 @@ metadata:
   labels:
 {{ toYaml . | indent 4 }}
 {{- end }}
-{{- with .Values.elasticsearch.annotations }}
+  {{- /* Deleting the Argo CD Application leaves Elasticsearch running. Values can override. */}}
   annotations:
-{{ toYaml . | indent 4 }}
-{{- end }}
+{{ toYaml (merge (deepCopy (.Values.elasticsearch.annotations | default dict)) (dict "argocd.argoproj.io/sync-options" "Delete=false")) | indent 4 }}
 spec:
   version: {{ .Values.elasticsearch.version | quote }}
+  {{- with .Values.elasticsearch.volumeClaimDeletePolicy }}
+  volumeClaimDeletePolicy: {{ . }}
+  {{- end }}
 {{- with $auth }}
   auth:
 {{ toYaml . | indent 4 }}

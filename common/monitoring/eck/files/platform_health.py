@@ -108,6 +108,10 @@ def check_remote_clusters(kube: Kubernetes, config: dict) -> Problems:
     if gateways is None or endpoints is None:
         # Submariner is not installed.
         return {}
+    if not gateways["items"] and not endpoints["items"]:
+        # No gateway runs and no cluster has joined yet: there is nothing to reach. When
+        # a gateway stops later, the Endpoints of the joined clusters stay and are reported.
+        return {}
     active = [
         gateway
         for gateway in gateways["items"]

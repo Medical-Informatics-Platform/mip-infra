@@ -191,7 +191,7 @@ The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 mi
 | --- | --- |
 | A node is down | A node of the cluster is not Ready |
 | A federation is down | In a namespace with the label `mip.namespace-type=federation`, the Service `exaflow-controller-service` has no ready endpoint. The readiness probe of the controller, `/healthcheck`, fails when the controller cannot reach its workers, local or remote |
-| A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
+| A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed, and while no gateway runs and no cluster has joined |
 | Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown |
 | A lifecycle job does not run | The CronJob `eck-lifecycle` has had no successful run for 3 hours, or `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`), or the CronJob is missing. This covers a job that fails, cannot reach Elasticsearch, or cannot start |
 
@@ -246,6 +246,10 @@ The jobs log in as file-realm users, not as `elastic`. ECK creates them from the
 ILM and SLM act with the privileges of the user who last wrote their policy: hence `create_snapshot` for the scheduled snapshots, and `manage` for rollover and delete.
 
 Neither user can delete a repository or a snapshot, read documents, or manage users. Through its policies, `eck-lifecycle` can still delete Beats indices or shorten the retention; the snapshots and the copy protect against that. Elasticsearch has no privilege for a single repository, so `eck-snapshot-copy` can register other repositories too; the lifecycle job writes `mip-snapshots` back within an hour.
+
+### The data volumes
+
+Deleting the Argo CD Application `eck-stack` leaves Elasticsearch running: the resource has `argocd.argoproj.io/sync-options: Delete=false`. If the Elasticsearch resource is deleted, ECK keeps its data claims (`elasticsearch.volumeClaimDeletePolicy: DeleteOnScaledownOnly`), and a new resource of the same name starts on the same data. To remove the data, delete the claims `elasticsearch-data-*` by hand after the resource.
 
 ### The repository volume
 
@@ -323,7 +327,7 @@ A copy made while Elasticsearch writes may not be restorable. Elastic supports t
 | `readonly` | The repository is read-only during the whole copy. Snapshots and deletions that start then fail; the copy runs after the daily snapshot |
 | `auto` (default) | `snapshot` when the cluster can take one, `readonly` otherwise. The log of the `view` container says which |
 
-`snapshot` needs a VolumeSnapshotClass for the CephFS driver (the default class, or `lifecycle.copy.volumeSnapshotClassName`) and the Role in [`eck-snapshot-copy-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml), applied by hand. Check with `kubectl get volumesnapshotclasses`.
+`snapshot` needs a VolumeSnapshotClass for the CephFS driver (the default class, or `lifecycle.copy.volumeSnapshotClassName`) and the Role in [`eck-snapshot-copy-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml), applied by hand. Check with `kubectl get volumesnapshotclasses`. [`eck-stack.yaml`](../eck-stack.yaml) sets `readonly`, as the cluster has no such class.
 
 How the sidecar opens and closes the view:
 

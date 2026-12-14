@@ -65,7 +65,13 @@ elasticsearch:
   # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
   version: 8.19.26
   labels: {}
+  # The template adds argocd.argoproj.io/sync-options: Delete=false, so that deleting the
+  # Argo CD Application leaves Elasticsearch running. Set the key here to change it.
   annotations: {}
+  # DeleteOnScaledownOnly: ECK keeps the data claims when the Elasticsearch resource is
+  # deleted, so a new resource of the same name starts on the same data. The ECK default,
+  # DeleteOnScaledownAndClusterDeletion, deletes them with the resource.
+  volumeClaimDeletePolicy: DeleteOnScaledownOnly
   # No `http:` block: only set it to override operator defaults. Zero-value
   # leaves (selfSignedCertificate.disabled: false, empty annotations) are
   # stripped by the ECK operator's read-modify-write, so rendering them makes
