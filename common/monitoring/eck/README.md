@@ -218,6 +218,8 @@ Logs and metrics are kept for one year: the last 30 days in Elasticsearch, where
 
 An index leaves Elasticsearch 30 days after rollover, and the snapshots that hold it stay for 365 days more. So every day of data can be restored for at least one year. The CronJobs run in UTC (`lifecycle.timeZone`).
 
+All copies are on the same Ceph cluster. For a copy off site, see [Off-site copy](#off-site-copy).
+
 ### The lifecycle job
 
 The CronJob `eck-lifecycle` (`files/lifecycle.py`) runs every hour. It writes the repository and the three policies through the Elasticsearch API when they are missing or differ from the values. Every difference counts, an added phase too, so a policy changed by hand is written back. The Beats do not write their ILM policy (`setup.ilm.overwrite: false`).
@@ -428,6 +430,27 @@ stage() {  # stage <job name> NAME=VALUE...
    curl -sk -u "elastic:$ES_PASS" -X DELETE "https://localhost:9200/_snapshot/from-copy"
    stage clear-1 ACTION=clear
    ```
+
+### Off-site copy
+
+The backups do not follow the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 of them off site. There are three copies, in Elasticsearch, in the repository and in the copy, but all are on the same Ceph cluster at the same site. A loss of that Ceph cluster or of the site loses all of them. The chart does not make an off-site copy. Make one from a server outside the cluster, at another site, that pulls the copy volume on a schedule:
+
+- **Pull, do not push.** The server reads from the cluster, and the cluster has no credentials for the server. Then nobody with access to the cluster or to Elasticsearch can delete the off-site copy.
+- **Pull the copy volume `elasticsearch-snapshots-copy`, not the repository.** Its files are only added, never changed, and each lineage can be restored on its own.
+- **Read a fixed state.** Pull from a Ceph snapshot of the volume, or outside the hours of the copy job (from 04:30 UTC, `lifecycle.copy.schedule`). A file list taken while the copy job writes can name a new generation without all of its files.
+- **Read only.** Give the server a read-only Ceph client key, or a read-only snapshot. The storage administrators set this up. The RBD image of the volume:
+
+  ```bash
+  kubectl get pv "$(kubectl -n elastic-system get pvc elasticsearch-snapshots-copy -o jsonpath='{.spec.volumeName}')" \
+    -o jsonpath='{.spec.csi.volumeAttributes.pool}/{.spec.csi.volumeAttributes.imageName}{"\n"}'
+  ```
+
+- **Never delete what the source deleted.** Copy only new files (for example `rsync` without `--delete`), and delete on the server by its own rule: files older than 400 days, as the copy does. Storage that cannot overwrite or delete before a date (object lock) is better still.
+- **Encrypt.** The logs can hold personal data. Encrypt the transfer and the storage on the server, and limit who can read it.
+- **Watch it.** Alert when the last successful pull is older than two days.
+- **Test a restore.** Now and then, restore a snapshot from the off-site copy into a test cluster, as in [Restore from the copy](#restore-from-the-copy) steps 3 to 5.
+
+Ceph RBD mirroring of the copy volume to a Ceph cluster at another site is another way. Its `rbd-mirror` daemon runs at the target and pulls. Keep snapshots of the mirrored image there, as a mirror also copies a deletion.
 
 ## Stack version upgrades
 
