@@ -2,40 +2,38 @@
 copy back for a restore.
 
 Commands:
-- copy: runs in the CronJob <release>-snapshot-copy. Copies from the view of the repository
-  that the sidecar snapshot_view.py opened (/run/copy/view.json).
+- copy: runs in the CronJob <release>-snapshot-copy. Copies from the view of the repository that
+  the sidecar snapshot_view.py opened (/run/copy/view.json), and leaves a receipt
+  (/run/copy/result.json) that the sidecar stores in Elasticsearch.
 - staging: runs in the CronJob <release>-snapshot-stage, started by hand for a restore. ACTION
-  list prints the generations in the copy and their snapshots; stage copies a lineage of the
-  copy to the staging directory on the repository volume, with MAX_GENERATION set only up to
-  that index-N; clear deletes the staging directory. list and stage take the locks of the copy
-  job: they fail while a copy job runs.
+  list prints the generations of a lineage and their snapshots; stage copies a lineage, with
+  MAX_GENERATION only up to that index-N, to the staging directory on the repository volume;
+  clear deletes that directory. Every action takes the locks of the copy job.
 
 The copy volume:
-  /copy/<repository>/.lock      held by a copy run; a second run stops at once
+  /copy/<repository>/.lock      held by a copy run
   /copy/<repository>/current    the lineage that the repository is copied to
   /copy/<repository>/<lineage>  the files of one repository, as Elasticsearch wrote them
 
 A lineage is named after the uuid of the repository, read from its newest index-N. Only index-N
 names repeat in a repository. When the uuid changes (the repository volume was emptied or
 replaced), or an index-N of the same name has other content (the volume was set back to an
-older state), the copy starts a new lineage: <uuid>, or <uuid>.2, .3 and so on. The old one
-stays, and is deleted as a whole when its newest file is older than KEEP_DAYS.
+older state), the copy starts a new lineage: <uuid>, <uuid>.2, <uuid>.3 and so on.
 
 Rules of the copy:
-- Only the directory <repository> on the copy volume and the repository view are read or
-  written. Other entries, such as lost+found on an ext4 volume, are not touched.
-- The view does not change during the run. Data files are copied first and the index-N
-  generations last, so a run that is stopped leaves no generation without its files.
-- A file in the copy is never overwritten. A file that is in the copy with another size than
-  in the repository is reported and fails the run: Elasticsearch never rewrites a file.
-- Each file is written to <name>.part, synced to disk, and then renamed.
-- index.latest is not copied: it is the only file Elasticsearch rewrites. Without it,
-  Elasticsearch reads the highest index-N generation. The tests-* directories of a repository
-  verification are not copied either.
-- A file of the current lineage is deleted when it is older than KEEP_DAYS and the repository
-  no longer has it. The cleanup
-  runs before the copy, so a full volume can recover.
-- A directory or file that cannot be read fails the run.
+- On the copy volume, only the directory <repository> is used; other entries, such as
+  lost+found, are not touched. The view must be inside the repository mount.
+- The view does not change during the run. Data files are copied first and index-N generations
+  last, so a stopped run leaves no generation without its files.
+- A file is never overwritten. A file with another size in the copy than in the repository
+  fails the run: Elasticsearch never rewrites a file.
+- Each file is written to <name>.part, synced to disk, and renamed.
+- index.latest, the only file Elasticsearch rewrites, is not copied; without it Elasticsearch
+  reads the highest index-N. Nor are the tests-* directories of repository checks.
+- The cleanup runs first, so a full volume can recover. A file of the current lineage goes when
+  it is older than KEEP_DAYS and the repository no longer has it; an old lineage goes as a whole
+  when its newest file is older than KEEP_DAYS.
+- A file or directory that cannot be read fails the run.
 """
 
 import fcntl

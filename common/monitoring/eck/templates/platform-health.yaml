@@ -4,11 +4,11 @@
 {{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
 {{- $teams := .Values.alertNotifier.teams | default dict }}
 {{- $notify := and .Values.alertNotifier.enabled ($teams.enabled | default false) }}
-# Checks that the nodes and the federations are up, and sends changes to Teams
-# (files/platform_health.py). It reads the Kubernetes API with the ClusterRole of
-# base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by hand. It has no
-# Elasticsearch credentials. With the alert notifier and Teams on, it mounts only the Teams
-# webhook of the notifier Secret.
+# Checks that the nodes, the federations, Elasticsearch and the lifecycle jobs are up, and sends
+# changes to Teams (files/platform_health.py, README "Platform alerts"). It reads the Kubernetes
+# API with the RBAC of base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, applied by
+# hand, and has no Elasticsearch credentials. With the alert notifier and its Teams output on,
+# it mounts only the Teams webhook of the notifier Secret.
 apiVersion: batch/v1
 kind: CronJob
 metadata:

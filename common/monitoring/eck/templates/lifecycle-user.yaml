@@ -2,20 +2,18 @@
 {{- $lc := .Values.lifecycle }}
 {{- $ns := .Values.elasticsearch.namespace | default (include "eck-stack.operatorNamespace" .) }}
 {{- /*
-File-realm users of the lifecycle jobs (spec.auth in templates/elasticsearch.yaml).
+File-realm users of the lifecycle jobs (spec.auth in templates/elasticsearch.yaml). README,
+"Users".
 
-eck-lifecycle, for the lifecycle job: writes the repository and the policies, takes snapshots,
-manages the Beats indices, reads the cluster health. ILM and SLM act with the privileges of the
-user who last wrote their policy: SLM takes the scheduled snapshots (create_snapshot), ILM rolls
-over and deletes the Beats indices (manage). SLM deletes expired snapshots itself. The index
-eck-lifecycle-state holds the last Teams message sent (files/lifecycle.py); it reads the time of
-the last copy from eck-snapshot-copy-state.
+eck-lifecycle, for the lifecycle job. ILM and SLM act with the privileges of the user who last
+wrote their policy, so it takes snapshots (create_snapshot) and manages the Beats indices
+(manage), besides writing the repository and the policies. It keeps its Teams state in
+eck-lifecycle-state and reads the copy receipt in eck-snapshot-copy-state.
 
-eck-snapshot-copy, for the sidecar of the copy job: reads and writes the repository settings,
-to make the repository read-only, and writes the time of the last successful copy to its own
-index eck-snapshot-copy-state. The sidecar has a Kubernetes token too, so it gets the least. Elasticsearch
-grants repository writes for all repositories: it could register another repository too. The
-lifecycle job writes mip-snapshots back within an hour.
+eck-snapshot-copy, for the sidecar of the copy job, which also has a Kubernetes token: only the
+repository settings, and its receipt in eck-snapshot-copy-state. Elasticsearch has no privilege
+for a single repository, so it could register others; the lifecycle job writes mip-snapshots
+back within an hour.
 
 Neither can delete a repository or a snapshot, read documents, or manage users.
 */}}

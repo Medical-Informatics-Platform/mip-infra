@@ -1,18 +1,16 @@
 """Write the snapshot repository and the lifecycle policies, then check that backups work.
 
-Runs as the CronJob <release>-lifecycle (templates/lifecycle-cronjob.yaml), every hour. The
-settings come from config.json in the ConfigMap <release>-lifecycle, rendered from the chart
-values.
+Runs as the CronJob <release>-lifecycle (templates/lifecycle-cronjob.yaml), every hour, with
+the settings in config.json of the ConfigMap <release>-lifecycle.
 
-1. The snapshot repository, the snapshot policy and the ILM policies are written when they
-   are missing or differ from config.json. The order matters: the snapshot policy needs the
-   repository, and the ILM policies name the snapshot policy.
-2. The copy job (snapshot_view.py) keeps the repository read-only during a copy, under a
-   lease in the repository settings. After the lease ends, the repository is made writable.
-3. Health checks, also of the copy job: the time of its last success is in the index
-   eck-snapshot-copy-state. Every problem is printed and fails the job. With Teams configured, the
-   problems are sent there: when they change, once a day while they last, and once when they
-   are resolved. The last message sent is in the index eck-lifecycle-state.
+1. The repository, the snapshot policy and the ILM policies are written when they are missing
+   or differ from config.json, in that order: the snapshot policy needs the repository, and the
+   ILM policies name the snapshot policy.
+2. The copy job keeps the repository read-only under a lease in its settings
+   (snapshot_view.py). A lease that is over is ended here.
+3. Health checks, the copy included: its receipt is in the index eck-snapshot-copy-state. Every
+   problem is printed and fails the job. With Teams configured, the problems are sent there
+   (teams.py), with the last message kept in the index eck-lifecycle-state.
 """
 
 import signal

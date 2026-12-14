@@ -1,29 +1,28 @@
 """Give the copy job a view of the snapshot repository that does not change during the copy.
 
-Runs as the sidecar container `view` of the CronJob <release>-snapshot-copy, and logs in to
+Runs as the sidecar container `view` of the CronJob <release>-snapshot-copy. It logs in to
 Elasticsearch as eck-snapshot-copy, which can only read and write the repository settings.
 
-Elastic supports two ways to back up a repository: copy an atomic filesystem snapshot of it, or
-stop all writes to it during the copy. Modes (lifecycle.copy.mode):
+Elastic supports two ways to back up a repository: copy an atomic filesystem snapshot, or stop
+all writes during the copy. Modes (lifecycle.copy.mode):
 
-- snapshot: a VolumeSnapshot of the repository volume. On CephFS it appears read-only under
-  .snap in the mounted volume, and the copy reads it from there. The repository is read-only
-  only while the VolumeSnapshot is taken, so that it holds no half-written file. Needs a
-  VolumeSnapshotClass for CephFS and the Role in
+- snapshot: a VolumeSnapshot of the repository volume, which CephFS shows read-only under .snap
+  in the mounted volume. The repository is read-only only while it is taken, so it holds no
+  half-written file. Needs a VolumeSnapshotClass for CephFS and the Role in
   base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml.
 - readonly: the repository is read-only during the whole copy, as Elastic recommends.
-  Snapshots and deletions that start during the copy fail.
+  Snapshots and deletions that start meanwhile fail.
 - auto: snapshot when the cluster can take one, otherwise readonly.
 
-Before anything else, the sidecar locks the copy volume, which it mounts read-only: one copy or
-stage job at a time. The repository is made read-only under a lease in its settings
-(es_client.py): the Job that holds it and until when. A retry pod of the same Job takes the lease over. If this container
-is killed, the lifecycle job makes the repository writable after the lease.
+The sidecar first locks the copy volume, which it mounts read-only: one copy or stage job at a
+time. It makes the repository read-only under a lease in its settings (es_client.py): the Job
+that holds it and until when. A retry pod of the same Job takes the lease over. If the sidecar
+is killed, the lifecycle job ends the read-only state when the lease is over.
 
-The view is written to /run/copy/view.json, {"mode", "path"} or {"error"}. The copy container
-starts after that file exists (startup probe). On SIGTERM, sent when the copy container has
-ended or the job deadline has passed, the sidecar closes the view, then stores the time of a
-successful copy (/run/copy/result.json) in the index eck-snapshot-copy-state.
+The view goes to /run/copy/view.json, {"mode", "path"} or {"error"}; the copy container starts
+when that file exists (startup probe). On SIGTERM, when the copy container has ended or at the
+job deadline, the sidecar closes the view, then stores the receipt of a successful copy
+(/run/copy/result.json) in the index eck-snapshot-copy-state.
 """
 
 import fcntl

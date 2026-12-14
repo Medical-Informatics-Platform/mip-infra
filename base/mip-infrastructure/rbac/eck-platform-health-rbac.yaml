@@ -8,8 +8,9 @@
 # does not cover is reported as failed, the others still run.
 #
 # Read only, and nothing secret: nodes, namespaces, EndpointSlices (the ready controllers of
-# the federations), the Submariner Gateway and Endpoint objects (the remote clusters), and the
-# Elasticsearch resource (its health). The only write is the state ConfigMap of the job.
+# the federations), the Submariner Gateway and Endpoint objects (the remote clusters), the
+# Elasticsearch resource (its health) and the lifecycle CronJobs (their last success). The only
+# write is the state ConfigMap of the job.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:

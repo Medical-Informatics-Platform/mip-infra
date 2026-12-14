@@ -1,29 +1,25 @@
-"""Check that the nodes and the federations of the platform are up, and send changes to Teams.
+"""Check that the platform is up, and send changes to Teams.
 
 Runs as the CronJob <release>-platform-health (templates/platform-health.yaml), every few
-minutes. It reads the Kubernetes API only, with the ClusterRole of
-base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml. Elasticsearch is not needed, so it
-also alerts when Elasticsearch is down.
+minutes. It reads only the Kubernetes API, with the RBAC of
+base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml, so it also works when Elasticsearch
+is down.
 
-Problems:
+Problems, by key:
 - node:<name>: a node of the cluster is not Ready.
-- federation:<namespace>: no endpoint of the controller Service of a federation (a namespace
-  with the label federationLabel) is ready. The readiness probe of the controller is
-  /healthcheck, which fails when the controller cannot reach its workers, local or remote.
-- remote:<cluster>: a remote cluster that joined Submariner (an Endpoint object of another
-  cluster) has no connected tunnel at the active gateway: the remote node of a hybrid
-  federation is down, or cannot be reached. Skipped where Submariner is not installed.
-- elasticsearch: the health that ECK reports for the Elasticsearch resource is red or unknown.
-  The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself.
-- cronjob:<name>: the lifecycle or the copy CronJob has had no successful run for a time: it
-  fails, cannot reach Elasticsearch, or cannot start.
+- federation:<namespace>: in a namespace with the label federationLabel, no endpoint of the
+  controller Service is ready. Its readiness probe, /healthcheck, fails when the controller
+  cannot reach its workers, local or remote.
+- remote:<cluster>: a remote cluster that joined Submariner has no connected tunnel at the
+  active gateway. Skipped where Submariner is not installed.
+- elasticsearch: ECK reports the health of the Elasticsearch resource as red or unknown.
+- cronjob:<name>: the lifecycle or the copy CronJob has had no successful run for maxHours, or
+  does not exist.
 - check:<name>: a check failed, for example because the RBAC does not cover a renamed object.
 
-A problem is reported when it has lasted graceMinutes. The state, when each problem was first
-seen and which problems were sent to Teams, is in the ConfigMap <release>-platform-health-state.
-With Teams configured, a message goes out when the set of reported problems changes, once a day
-while it lasts, and once when it is resolved (teams.py). The job fails while problems are
-reported.
+A problem is reported when it has lasted graceMinutes, and the job fails while there are any.
+The ConfigMap <release>-platform-health-state holds when each problem was first seen and the
+Teams messages (teams.py).
 """
 
 import json
