@@ -38,7 +38,9 @@ spec:
           labels:
             app.kubernetes.io/name: {{ .Release.Name }}-snapshot-copy
             app.kubernetes.io/instance: {{ .Release.Name }}
+            {{- include "eck-stack.copyVolumeLabel" . | nindent 12 }}
         spec:
+          {{- include "eck-stack.copyVolumeAffinity" . | nindent 10 }}
           # A new pod for each attempt, so the view is opened again.
           restartPolicy: Never
           serviceAccountName: {{ .Release.Name }}-snapshot-copy

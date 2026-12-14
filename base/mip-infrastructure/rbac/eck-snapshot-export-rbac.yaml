@@ -1,0 +1,70 @@
+---
+# Account of a server outside the cluster that pulls the copy of the Elasticsearch snapshots
+# (common/monitoring/eck/README.md, "Off-site copy"). Applied by hand; optional.
+#
+# The names are those of the Helm release eck and of the default values. With other values,
+# change them here too.
+#
+# The account can only:
+# - scale the StatefulSet eck-snapshot-export (its scale subresource holds nothing but the
+#   number of replicas), and read it;
+# - read the pod eck-snapshot-export-0 and wait for it;
+# - run commands in that pod with kubectl exec (kubectl 1.30 or later).
+# The pod mounts only the copy, read-only, and has no token, no Secret and no network. So the
+# account can read the copy and nothing else: no Secret, no other pod, no Elasticsearch.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: eck-snapshot-puller
+  namespace: elastic-system
+automountServiceAccountToken: false
+---
+# The token of the server. Kubernetes writes it into the Secret. Read it once, store it only on
+# the server, and delete this Secret and apply the file again to replace the token.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: eck-snapshot-puller-token
+  namespace: elastic-system
+  annotations:
+    kubernetes.io/service-account.name: eck-snapshot-puller
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: eck-snapshot-puller
+  namespace: elastic-system
+rules:
+  - apiGroups: [apps]
+    resources: [statefulsets/scale]
+    resourceNames: [eck-snapshot-export]
+    verbs: [get, patch, update]
+  - apiGroups: [apps]
+    resources: [statefulsets]
+    resourceNames: [eck-snapshot-export]
+    verbs: [get]
+  # list and watch only with fieldSelector=metadata.name=eck-snapshot-export-0, as kubectl
+  # wait does.
+  - apiGroups: ['']
+    resources: [pods]
+    resourceNames: [eck-snapshot-export-0]
+    verbs: [get, list, watch]
+  - apiGroups: ['']
+    resources: [pods/exec]
+    resourceNames: [eck-snapshot-export-0]
+    verbs: [create]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: eck-snapshot-puller
+  namespace: elastic-system
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: eck-snapshot-puller
+subjects:
+  - kind: ServiceAccount
+    name: eck-snapshot-puller
+    namespace: elastic-system

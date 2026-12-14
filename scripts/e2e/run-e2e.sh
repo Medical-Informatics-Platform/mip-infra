@@ -516,6 +516,31 @@ MANIFEST
   take_snapshot "$es" "${es_auth[@]}" >/dev/null
   echo "OK: the repository is writable again after the copy"
 
+  step "Verify the off-site pull with the account of the puller"
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml"
+  retry 10 2 "the token of the puller was not created" bash -c \
+    "kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | grep -q ."
+  local puller=$WORKDIR/puller-kubeconfig admin token
+  token=$(kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | base64 -d)
+  kubectl config view --raw --minify >"$puller"
+  admin=$(KUBECONFIG=$puller kubectl config view -o jsonpath='{.users[0].name}')
+  KUBECONFIG=$puller kubectl config set-credentials eck-snapshot-puller --token "$token" >/dev/null
+  KUBECONFIG=$puller kubectl config set-context --current --user eck-snapshot-puller >/dev/null
+  KUBECONFIG=$puller kubectl config unset "users.$admin" >/dev/null
+  if KUBECONFIG=$puller kubectl -n elastic-system get secrets >/dev/null 2>&1; then
+    fail "the puller can read Secrets"
+  fi
+  out=$(KUBECONFIG=$puller "$REPO_ROOT/scripts/eck-pull-copy.sh" "$WORKDIR/offsite") \
+    || { echo "$out"; fail "the off-site pull failed"; }
+  echo "$out"
+  [[ -s $WORKDIR/offsite/current && -s $WORKDIR/offsite/.last-pull ]] || fail "the pull left no copy"
+  out=$(KUBECONFIG=$puller "$REPO_ROOT/scripts/eck-pull-copy.sh" "$WORKDIR/offsite") \
+    || { echo "$out"; fail "the second off-site pull failed"; }
+  grep -qx 'Files to pull: 1' <<<"$out" || fail "the second pull copied more than the file current: $out"
+  [[ $(kubectl -n elastic-system get statefulset eck-snapshot-export -o jsonpath='{.spec.replicas}') == 0 ]] \
+    || fail "the pull did not scale the export StatefulSet back to 0"
+  echo "OK: the puller pulled the copy, then only what changed, and stopped the export pod"
+
   step "Verify a restore from the copy"
   run_job eck-snapshot-stage "e2e-snapshot-list-$run" 300 ACTION=list
   grep -qE '^  index-[0-9]+: [1-9][0-9]* snapshots' <<<"$JOB_LOG" \

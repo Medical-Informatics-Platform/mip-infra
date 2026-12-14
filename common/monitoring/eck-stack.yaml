@@ -70,6 +70,12 @@ spec:
       name: eck-snapshot-copy-user
       namespace: elastic-system
       jsonPointers: [/data/password]
+    # The off-site pull scales it (README, "Off-site copy").
+    - group: apps
+      kind: StatefulSet
+      name: eck-snapshot-export
+      namespace: elastic-system
+      jsonPointers: [/spec/replicas]
     # The platform health job writes its state there.
     - kind: ConfigMap
       name: eck-platform-health-state

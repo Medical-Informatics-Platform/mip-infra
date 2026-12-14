@@ -86,11 +86,14 @@ ECK, after the first sync of `eck-stack`, when the namespace `elastic-system` ex
   them is down.
 - `eck-snapshot-copy-rbac.yaml`, optional, lets the copy job take a VolumeSnapshot of the
   repository volume. Without it, the repository is read-only during the copy.
+- `eck-snapshot-export-rbac.yaml`, optional, is the account of a server outside the cluster
+  that pulls the copy off site. It can read the copy and nothing else.
 
   ```bash
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
   kubectl apply -f base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml
   ```
 
 ## 4. Bootstrap the AppProjects

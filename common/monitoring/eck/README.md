@@ -20,15 +20,17 @@ Optional components (disabled by default):
 - Default StorageClass compatible with the sample workloads (defaults assume `ceph-corbo-rbd-hdd-retain` for Elasticsearch data and Beat state; 50Gi per ES node).
 - A ReadWriteMany storage class for the snapshot repository (default `ceph-corbo-cephfs-retain`, 500Gi), and a storage class for its copy (default `ceph-corbo-rbd-hdd-retain`, 500Gi). See [Retention and backups](#retention-and-backups).
 - Kubernetes 1.30 or later, for the native sidecar of the copy job and the admission policies.
-- Three files applied by hand after the first sync, when `elastic-system` exists:
+- Files applied by hand after the first sync, when `elastic-system` exists:
   - `eck-snapshot-admission.yaml`: refuses to delete the snapshot claims ([The repository volume](#the-repository-volume));
   - `eck-platform-health-rbac.yaml`: the RBAC of the platform health job ([Platform alerts](#platform-alerts));
-  - `eck-snapshot-copy-rbac.yaml`, optional: lets the copy job use a CephFS snapshot, together with a VolumeSnapshotClass for the CephFS driver ([Copy of the repository](#copy-of-the-repository)).
+  - `eck-snapshot-copy-rbac.yaml`, optional: lets the copy job use a CephFS snapshot, together with a VolumeSnapshotClass for the CephFS driver ([Copy of the repository](#copy-of-the-repository));
+  - `eck-snapshot-export-rbac.yaml`, optional: the account of a server that pulls the copy off site ([Off-site copy](#off-site-copy)).
 
   ```bash
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-admission.yaml
   kubectl apply -f base/mip-infrastructure/rbac/eck-platform-health-rbac.yaml
   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-copy-rbac.yaml
+  kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml
   ```
 
 - Namespace prepared for Beats hostPath mounts (needed only if Beats are enabled and Pod Security Admission is enforced). Argo-managed installs via `common/monitoring/eck-stack.yaml` apply these labels automatically. For direct Helm installs, prepare the namespace manually:
@@ -433,12 +435,12 @@ stage() {  # stage <job name> NAME=VALUE...
 
 ### Off-site copy
 
-The backups do not follow the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 of them off site. There are three copies, in Elasticsearch, in the repository and in the copy, but all are on the same Ceph cluster at the same site. A loss of that Ceph cluster or of the site loses all of them. The chart does not make an off-site copy. Make one from a server outside the cluster, at another site, that pulls the copy volume on a schedule:
+The backups do not follow the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 of them off site. There are three copies, in Elasticsearch, in the repository and in the copy, but all are on the same Ceph cluster at the same site. A loss of that Ceph cluster or of the site loses all of them. Make an off-site copy from a server outside the cluster, at another site, that pulls the copy volume on a schedule. The chart and [`eck-pull-copy.sh`](../../../scripts/eck-pull-copy.sh) provide such a pull ([below](#pull-through-kubernetes)); the server and its storage are yours. Guidelines:
 
 - **Pull, do not push.** The server reads from the cluster, and the cluster has no credentials for the server. Then nobody with access to the cluster or to Elasticsearch can delete the off-site copy.
 - **Pull the copy volume `elasticsearch-snapshots-copy`, not the repository.** Its files are only added, never changed, and each lineage can be restored on its own.
-- **Read a fixed state.** Pull from a Ceph snapshot of the volume, or outside the hours of the copy job (from 04:30 UTC, `lifecycle.copy.schedule`). A file list taken while the copy job writes can name a new generation without all of its files.
-- **Read only.** Give the server a read-only Ceph client key, or a read-only snapshot. The storage administrators set this up. The RBD image of the volume:
+- **Read a fixed state.** A file list taken while the copy job writes can name a new generation without all of its files. The export pod below keeps the copy unchanged during the pull. At the Ceph level, pull from a snapshot of the volume.
+- **Read only.** The account below can read the copy and nothing else. At the Ceph level, give the server a read-only client key, set up by the storage administrators. The RBD image of the volume:
 
   ```bash
   kubectl get pv "$(kubectl -n elastic-system get pvc elasticsearch-snapshots-copy -o jsonpath='{.spec.volumeName}')" \
@@ -451,6 +453,40 @@ The backups do not follow the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 of 
 - **Test a restore.** Now and then, restore a snapshot from the off-site copy into a test cluster, as in [Restore from the copy](#restore-from-the-copy) steps 3 to 5.
 
 Ceph RBD mirroring of the copy volume to a Ceph cluster at another site is another way. Its `rbd-mirror` daemon runs at the target and pulls. Keep snapshots of the mirrored image there, as a mirror also copies a deletion.
+
+#### Pull through Kubernetes
+
+The StatefulSet `eck-snapshot-export` has 0 replicas (`lifecycle.copy.export`). The server scales it to 1, and its pod `eck-snapshot-export-0` mounts the copy read-only. When the copy and stage jobs do not run, the pod takes their locks and becomes ready. While it is ready the copy does not change, and the copy and stage jobs fail if they start. The server reads the copy with `kubectl exec`, then scales the StatefulSet back to 0. After `lifecycle.copy.export.windowMinutes` (240) the pod releases the locks, also when the server never scales it back.
+
+The server uses the account `eck-snapshot-puller` of [`eck-snapshot-export-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml). It can scale that StatefulSet, read its pod, and run commands in that pod, nothing else. The pod has no token, no Secret and no network, so a command run in it can read the copy and nothing else. The server needs access to the Kubernetes API, and kubectl 1.30 or later.
+
+1. Apply the account, and read its token and the CA of the cluster:
+
+   ```bash
+   kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml
+   kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | base64 -d > token
+   kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
+   ```
+
+2. On the server, make a kubeconfig with them, then delete the two files:
+
+   ```bash
+   export KUBECONFIG=/etc/eck-pull/kubeconfig
+   kubectl config set-cluster mip --server https://<api server>:6443 --certificate-authority ca.crt --embed-certs
+   kubectl config set-credentials eck-snapshot-puller --token "$(cat token)"
+   kubectl config set-context eck-pull --cluster mip --user eck-snapshot-puller --namespace elastic-system
+   kubectl config use-context eck-pull
+   ```
+
+3. Run [`eck-pull-copy.sh`](../../../scripts/eck-pull-copy.sh) every day, away from the copy job (04:30 UTC, `lifecycle.copy.schedule`), for example with cron:
+
+   ```text
+   0 10 * * * KUBECONFIG=/etc/eck-pull/kubeconfig /opt/eck-pull/eck-pull-copy.sh /srv/eck-offsite
+   ```
+
+   The script waits for the pod, copies the files that the target does not have with the same size, checks the sizes, writes `<target>/.last-pull`, and scales the StatefulSet back to 0, also on failure. It never deletes a file in the target. Run one pull at a time.
+
+The token does not expire. Keep it only on the server. To replace it, delete the Secret `eck-snapshot-puller-token`, apply the file again, and repeat steps 1 and 2.
 
 ## Stack version upgrades
 

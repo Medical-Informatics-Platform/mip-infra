@@ -214,6 +214,21 @@ lifecycle:
     # <release>-snapshot-stage copies a lineage of the copy for a restore (README, "Restore
     # from the copy"). Elasticsearch sees it under snapshots.path.
     stagingDirectory: restore-staging
+    # A StatefulSet with 0 replicas, for a server outside the cluster that pulls the copy
+    # (README, "Off-site copy"). The server scales it to 1, reads the copy, and scales it to 0.
+    export:
+      enabled: true
+      # The pod keeps the copy unchanged this long, then releases it, also when the server
+      # never scales the StatefulSet back to 0. Keep it shorter than the time between the end
+      # of the copy job and its next start.
+      windowMinutes: 240
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 500m
+          memory: 128Mi
     resources:
       requests:
         cpu: 10m
