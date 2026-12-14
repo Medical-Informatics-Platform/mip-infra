@@ -3,8 +3,9 @@
 The webhook is the key teams-webhook of the Secret of the alert notifier, mounted as a file.
 A job keeps the keys of the problems it sent last, and when. decide() then sends when the set of
 problems changes, once a day while it lasts, and once when it is resolved. plan() adds the
-message saved before sending, so that no message, a resolved one included, is lost when sending
-or saving fails: at worst it is sent twice.
+message saved before sending: when sending or saving fails, it is sent again at the next runs
+until it is confirmed, so it can come more than once. A problem that clears before its message
+gets through shows up only in the resolved message.
 """
 
 import json

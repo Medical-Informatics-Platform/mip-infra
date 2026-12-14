@@ -266,8 +266,8 @@ def main() -> int:
             print(f"PROBLEM: {error}", file=sys.stderr)
             return 1
     else:
-        # Saved as pending before sending, confirmed after: a message is never lost, at worst
-        # it is sent twice (teams.plan).
+        # Saved as pending before sending, confirmed after; until then it is sent again at the
+        # next runs (teams.plan).
         try:
             save_state(kube, config, teams.with_pending(base, keys, now))
         except (CheckError, KubernetesError) as error:

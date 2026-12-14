@@ -257,8 +257,8 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
     message = teams.text(
         f"Elasticsearch backups ({config['source']})", header, problems
     )
-    # Saved as pending before sending, confirmed after: a message is never lost, at worst it
-    # is sent twice (teams.plan).
+    # Saved as pending before sending, confirmed after; until then it is sent again at the next
+    # runs (teams.plan).
     try:
         save_state(es, teams.with_pending(state, keys, now))
     except Exception as error:

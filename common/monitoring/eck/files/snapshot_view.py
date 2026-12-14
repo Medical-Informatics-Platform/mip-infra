@@ -178,6 +178,17 @@ def make_writable(config: dict) -> None:
         time.sleep(5)
 
 
+def delete_snapshot(kube: Kubernetes, base: str, name: str, uid: str) -> int:
+    """Delete a VolumeSnapshot. The uid as precondition: a newer object with the same name
+    is never deleted."""
+    status, _ = kube.request(
+        "DELETE",
+        f"{base}/{name}",
+        {"apiVersion": "v1", "kind": "DeleteOptions", "preconditions": {"uid": uid}},
+    )
+    return status
+
+
 def delete_old_snapshots(
     kube: Kubernetes, base: str, items: list, config: dict
 ) -> None:
@@ -187,16 +198,8 @@ def delete_old_snapshots(
     for item in items:
         created = datetime.fromisoformat(item["metadata"]["creationTimestamp"])
         if created < limit:
-            # The uid as precondition: a newer object with the same name is never deleted.
-            preconditions = {"uid": item["metadata"]["uid"]}
-            status, _ = kube.request(
-                "DELETE",
-                f"{base}/{item['metadata']['name']}",
-                {
-                    "apiVersion": "v1",
-                    "kind": "DeleteOptions",
-                    "preconditions": preconditions,
-                },
+            status = delete_snapshot(
+                kube, base, item["metadata"]["name"], item["metadata"]["uid"]
             )
             if status in (200, 202):
                 print(
@@ -247,7 +250,7 @@ def take_volume_snapshot(config: dict) -> dict:
     # No snapshot or deletion may write while the VolumeSnapshot is taken: the copy is
     # incremental and would keep a half-written file. make_writable below also ends a lease
     # that Elasticsearch set although its answer was lost.
-    created = False
+    uid = None
     try:
         make_read_only(Elasticsearch(config, config["copy"]["user"]), config)
         status, answer = kube.request("POST", base, body)
@@ -255,7 +258,7 @@ def take_volume_snapshot(config: dict) -> dict:
             raise Unavailable(
                 f"creating a VolumeSnapshot answered {status}: {answer['message']}"
             )
-        created = True
+        uid = answer["metadata"]["uid"]
         deadline = time.monotonic() + copy["snapshotTimeoutMinutes"] * 60
         while True:
             status, answer = kube.request("GET", f"{base}/{name}")
@@ -285,16 +288,22 @@ def take_volume_snapshot(config: dict) -> dict:
         if not path.is_dir():
             raise Unavailable(f"{path} does not exist")
     except BaseException:
-        if created:
+        if uid:
             try:
-                kube.request("DELETE", f"{base}/{name}")
+                delete_snapshot(kube, base, name, uid)
             except Unavailable:
                 pass
         raise
     finally:
         make_writable(config)
     print(f"Copy from the VolumeSnapshot {name}, seen at {path}")
-    return {"mode": "snapshot", "path": str(path), "volumeSnapshot": name, "base": base}
+    return {
+        "mode": "snapshot",
+        "path": str(path),
+        "volumeSnapshot": name,
+        "uid": uid,
+        "base": base,
+    }
 
 
 def open_view(config: dict) -> dict:
@@ -354,8 +363,8 @@ def report_copy(config: dict) -> None:
 def release(config: dict, view: dict) -> None:
     try:
         if view.get("mode") == "snapshot":
-            status, _ = Kubernetes().request(
-                "DELETE", f"{view['base']}/{view['volumeSnapshot']}"
+            status = delete_snapshot(
+                Kubernetes(), view["base"], view["volumeSnapshot"], view["uid"]
             )
             print(f"Deleted the VolumeSnapshot {view['volumeSnapshot']}: {status}")
         elif view.get("mode") == "readonly":
