@@ -377,8 +377,10 @@ def stage_locked(action: str, base: Path, lineage: str | None, target: Path) -> 
     marker = target.with_name(target.name + ".lineage")
     if action == "clear":
         # Only a directory that the stage job wrote, with its marker, or an empty one.
-        if target.exists() and any(target.iterdir()) and not marker.exists():
-            print(f"{target} has no staging marker: not deleted", file=sys.stderr)
+        staged = marker.read_text().strip() if marker.is_file() else ""
+        valid = staged and "/" not in staged and not staged.startswith(".")
+        if target.exists() and any(target.iterdir()) and not valid:
+            print(f"{target} has no valid staging marker: not deleted", file=sys.stderr)
             return 1
         if target.exists():
             shutil.rmtree(target)

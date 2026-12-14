@@ -242,7 +242,8 @@ platformHealth:
   # Namespace of the Submariner gateway, for the remote nodes of hybrid federations.
   submarinerNamespace: submariner-operator
   # Hours without a successful run of the lifecycle and copy CronJobs. Seen from the Kubernetes
-  # API, so a job that cannot reach Elasticsearch or cannot start counts too.
+  # API, so a job that cannot reach Elasticsearch or cannot start counts too. Keep each above
+  # the interval of its schedule (lifecycle.schedule, lifecycle.copy.schedule) plus a margin.
   maxHoursWithoutSuccess:
     lifecycle: 3
     copy: 36

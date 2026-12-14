@@ -198,7 +198,8 @@ def check_cronjobs(kube: Kubernetes, config: dict) -> Problems:
             missing_ok=True,
         )
         if job is None:
-            # Turned off in the values.
+            # The chart lists only the CronJobs it renders: a missing one is a broken sync.
+            problems[f"cronjob:{name}"] = f"the CronJob {name} does not exist"
             continue
         success = (job.get("status") or {}).get("lastSuccessfulTime")
         since = datetime.fromisoformat(success or job["metadata"]["creationTimestamp"])
@@ -257,32 +258,39 @@ def main() -> int:
         )
 
     keys = sorted(reported)
-    old = {"sent": state.get("sent", []), "sentAt": state.get("sentAt", 0)}
-    header = teams.decide(old["sent"], old["sentAt"], keys, now)
+    base = {**state, "firstSeen": first_seen}
+    header = teams.plan(state, keys, now)
     url = teams.webhook() if config.get("teams") else ""
-    send = bool(header and url)
-    new_state = {
-        "firstSeen": first_seen,
-        **({"sent": keys, "sentAt": now} if send else old),
-    }
-    # The state first: a message whose state is not saved would get no resolved message.
-    try:
-        save_state(kube, config, new_state)
-    except (CheckError, KubernetesError) as error:
-        print(f"PROBLEM: {error}; nothing sent", file=sys.stderr)
-        return 1
-    if send:
+    if not (header and url):
+        # Nothing to send: keep the first-seen times. A pending message for these problems
+        # was delivered before.
+        try:
+            save_state(kube, config, teams.settled(base) if header is None else base)
+        except (CheckError, KubernetesError) as error:
+            print(f"PROBLEM: {error}", file=sys.stderr)
+            return 1
+    else:
+        # Saved as pending before sending, confirmed after: a message is never lost, at worst
+        # it is sent twice (teams.plan).
+        try:
+            save_state(kube, config, teams.with_pending(base, keys, now))
+        except (CheckError, KubernetesError) as error:
+            print(f"PROBLEM: {error}; nothing sent", file=sys.stderr)
+            return 1
         title = f"Platform health ({config['source']})"
         try:
             teams.post(url, teams.text(title, header, reported))
             print("Sent to Teams")
-        except (urllib.error.URLError, OSError) as error:
-            print(f"Cannot send to Teams: {error}", file=sys.stderr)
             try:
-                # Back to the last message really sent: the next run sends again.
-                save_state(kube, config, {"firstSeen": first_seen, **old})
-            except (CheckError, KubernetesError) as undo:
-                print(f"Cannot undo the state ({undo}): the daily reminder sends it")
+                save_state(kube, config, teams.with_sent(base, keys, now))
+            except (CheckError, KubernetesError) as error:
+                print(
+                    f"Cannot confirm the message, sent again at the next run: {error}"
+                )
+        except (urllib.error.URLError, OSError) as error:
+            print(
+                f"Cannot send to Teams, sent at the next run: {error}", file=sys.stderr
+            )
     if reported:
         return 1
     print("Platform health: OK")

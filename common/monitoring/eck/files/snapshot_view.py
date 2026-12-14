@@ -188,10 +188,21 @@ def delete_old_snapshots(
     for item in items:
         created = datetime.fromisoformat(item["metadata"]["creationTimestamp"])
         if created < limit:
-            kube.request("DELETE", f"{base}/{item['metadata']['name']}")
-            print(
-                f"Deleted the VolumeSnapshot {item['metadata']['name']} of an old run"
+            # The uid as precondition: a newer object with the same name is never deleted.
+            preconditions = {"uid": item["metadata"]["uid"]}
+            status, _ = kube.request(
+                "DELETE",
+                f"{base}/{item['metadata']['name']}",
+                {
+                    "apiVersion": "v1",
+                    "kind": "DeleteOptions",
+                    "preconditions": preconditions,
+                },
             )
+            if status in (200, 202):
+                print(
+                    f"Deleted the VolumeSnapshot {item['metadata']['name']} of an old run"
+                )
 
 
 def take_volume_snapshot(config: dict) -> dict:

@@ -197,7 +197,7 @@ The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 mi
 | A federation is down | No ready endpoint of the Service `exaflow-controller-service` in a namespace with the label `mip.namespace-type=federation`. The readiness probe of the controller is `/healthcheck`, which fails when the controller cannot reach its workers, local or remote |
 | A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed |
 | Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown. The lifecycle job keeps its Teams state in Elasticsearch, so it cannot report this itself |
-| A lifecycle job does not run | No successful run of the CronJob `eck-lifecycle` for 3 hours, or of `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`). Covers a job that fails, cannot reach Elasticsearch, or cannot start. A job that fails because of a problem it reports itself shows up here too |
+| A lifecycle job does not run | No successful run of the CronJob `eck-lifecycle` for 3 hours, or of `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`), or the CronJob is missing. Covers a job that fails, cannot reach Elasticsearch, or cannot start. A job that fails because of a problem it reports itself shows up here too |
 
 A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). Two cases are reported although nothing broke:
 
@@ -236,9 +236,9 @@ Then it checks that backups work:
 
 A failed check fails the job. Its log lists the problems: `kubectl -n elastic-system logs job/<job>`. Argo CD is not a reliable signal: it shows a CronJob as Degraded only when a run fails after an earlier run succeeded.
 
-A failing or hanging copy job shows up through the copy check above. A lifecycle job that cannot start at all, for example because its image cannot be pulled, alerts no one: nothing in the cluster watches the status of Jobs. Look at `kubectl -n elastic-system get jobs` after a change of the chart.
+A failing or hanging copy job shows up through the copy check above. A lifecycle job that fails, cannot reach Elasticsearch, or cannot start at all, for example because its image cannot be pulled, is reported by the platform health job, which watches the CronJobs from the Kubernetes API ([Platform alerts](#platform-alerts)). With `platformHealth.enabled` off, nothing reports it.
 
-With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the problems to the Teams webhook of the [alert notifier](#alert-notifier-configuration): when the set of problems changes, once a day while they last, and once when they are resolved. The last message sent is kept in the index `eck-lifecycle-state`. When that index cannot be read, as when Elasticsearch is down, the job sends nothing: the platform health job reports an Elasticsearch that is down ([Platform alerts](#platform-alerts)). It mounts only the webhook key of the notifier Secret.
+With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, the job sends the problems to the Teams webhook of the [alert notifier](#alert-notifier-configuration): when the set of problems changes, once a day while they last, and once when they are resolved. The last message sent is kept in the index `eck-lifecycle-state`. Each message is saved as pending before it is sent and confirmed after, so no message is lost when Teams or the state cannot be reached; at worst it comes twice. When that index cannot be read, as when Elasticsearch is down, the job sends nothing: the platform health job reports an Elasticsearch that is down ([Platform alerts](#platform-alerts)). It mounts only the webhook key of the notifier Secret.
 
 ### Users
 
@@ -400,7 +400,7 @@ stage() {  # stage <job name> NAME=VALUE...
 
    Elasticsearch reads the highest generation `index-N`. If snapshots were deleted in the repository, the newest generations no longer list them: pick the last generation from before the deletion.
 
-2. Stage that lineage up to that generation. With `MAX_GENERATION`, set `LINEAGE` too: a copy run can switch the current lineage between the two jobs. The job checks that the generation exists and that the copy fits on the repository volume; if it does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
+2. Stage that lineage up to that generation. Do one restore at a time: a clear of another restore deletes the staging directory. With `MAX_GENERATION`, set `LINEAGE` too: a copy run can switch the current lineage between the two jobs. The job checks that the generation exists and that the copy fits on the repository volume; if it does not fit, increase `lifecycle.repositoryVolume.size`. A second run with another `MAX_GENERATION` removes the higher generations from the staging directory.
 
    ```bash
    stage stage-1 LINEAGE=<lineage> MAX_GENERATION=41

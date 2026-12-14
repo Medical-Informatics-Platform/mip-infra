@@ -2,7 +2,9 @@
 
 The webhook is the key teams-webhook of the Secret of the alert notifier, mounted as a file.
 A job keeps the keys of the problems it sent last, and when. decide() then sends when the set of
-problems changes, once a day while it lasts, and once when it is resolved.
+problems changes, once a day while it lasts, and once when it is resolved. plan() adds the
+message saved before sending, so that no message, a resolved one included, is lost when sending
+or saving fails: at worst it is sent twice.
 """
 
 import json
@@ -31,6 +33,39 @@ def decide(
     if not keys:
         return None
     return "new"
+
+
+def plan(state: dict, keys: list[str], now: float) -> str | None:
+    """What to send now, from the state of a job:
+      sent, sentAt        the problems of the last message delivered, and when
+      pending, pendingAt  the problems of a message saved before sending and not yet confirmed
+    A pending message for the same problems is sent again: delivered at least once. When the
+    problems changed, the pending message counts as delivered, so that a resolved message
+    follows it."""
+    pending = state.get("pending")
+    if pending is None or keys == pending:
+        return decide(state.get("sent", []), state.get("sentAt", 0), keys, now)
+    return decide(pending, state.get("pendingAt", now), keys, now)
+
+
+def with_pending(state: dict, keys: list[str], now: float) -> dict:
+    """The state to save before sending."""
+    return {**state, "pending": keys, "pendingAt": now}
+
+
+def with_sent(state: dict, keys: list[str], now: float) -> dict:
+    """The state to save after the message was delivered."""
+    settled_state = settled(state)
+    return {**settled_state, "sent": keys, "sentAt": now}
+
+
+def settled(state: dict) -> dict:
+    """The state without a pending message."""
+    return {
+        key: value
+        for key, value in state.items()
+        if key not in ("pending", "pendingAt")
+    }
 
 
 def text(title: str, header: str, problems: dict[str, str]) -> str:

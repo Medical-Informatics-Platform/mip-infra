@@ -245,31 +245,37 @@ def notify(es: Elasticsearch, config: dict, problems: Problems) -> None:
         )
         return
     keys = sorted(problems)
-    header = teams.decide(state.get("problems", []), state.get("sentAt", 0), keys, now)
+    header = teams.plan(state, keys, now)
     if header is None:
+        if "pending" in state:
+            # The pending message was for these problems and was delivered before.
+            try:
+                save_state(es, teams.settled(state))
+            except Exception as error:
+                print(f"Cannot save the state: {error}", file=sys.stderr)
         if keys:
             print("Teams: these problems were sent already")
         return
     message = teams.text(
         f"Elasticsearch backups ({config['source']})", header, problems
     )
-    # The state first: a message whose state is not saved would get no resolved message.
+    # Saved as pending before sending, confirmed after: a message is never lost, at worst it
+    # is sent twice (teams.plan).
     try:
-        save_state(es, {"problems": keys, "sentAt": now})
+        save_state(es, teams.with_pending(state, keys, now))
     except Exception as error:
         print(f"Cannot save the message, nothing sent: {error}", file=sys.stderr)
         return
     try:
         post_to_teams(url, message)
     except (urllib.error.URLError, OSError) as error:
-        print(f"Cannot send to Teams: {error}", file=sys.stderr)
-        try:
-            # Back to the last message really sent: the next run sends again.
-            save_state(es, state)
-        except Exception as undo:
-            print(f"Cannot undo the state ({undo}): the daily reminder sends it")
+        print(f"Cannot send to Teams, sent at the next run: {error}", file=sys.stderr)
         return
     print("Sent to Teams")
+    try:
+        save_state(es, teams.with_sent(state, keys, now))
+    except Exception as error:
+        print(f"Cannot confirm the message, sent again at the next run: {error}")
 
 
 def check(es: Elasticsearch, config: dict) -> Problems:
