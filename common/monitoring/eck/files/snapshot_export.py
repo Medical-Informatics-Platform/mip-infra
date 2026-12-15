@@ -8,17 +8,36 @@ Commands:
   After WINDOW_MINUTES it removes the file and releases the locks, also when the server never
   scales the StatefulSet back to 0.
 - ready: the readiness probe.
-- list: prints "epoch\t<epoch>", then "<size>\t<path>" for each file of the copy, relative to
-  /copy/<repository>.
+- list: prints "epoch\t<epoch>" and "key\t<key id>", then "<size>\t<path>" for each file of the
+  copy, relative to /copy/<repository>, with the size it has when sent.
 - send <epoch>: reads paths from list on standard input, one per line, and writes these files
   as a tar stream to standard output. Exits with 3 when the window of that epoch ends, also in
   the middle of the transfer, so a transfer that ends with 0 was read in one window.
 
 The server runs list and send with kubectl exec. An admission policy allows it no other command
 (base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml).
+
+send encrypts every file but `current`, with the key in KEY_FILE (32 bytes, base64), so that the
+server holds no readable log. The key stays in the cluster. A file is sent as:
+
+  "ECK1" | key id (8 bytes) | IV (16) | ciphertext | tag (32)
+
+- From the key K: encryption key = HMAC-SHA256(K, "eck-export encryption"), authentication key
+  = HMAC-SHA256(K, "eck-export authentication"), IV key = HMAC-SHA256(K, "eck-export iv"), key
+  id = the first 8 bytes of HMAC-SHA256(K, "eck-export key id").
+- IV: the first 16 bytes of HMAC-SHA256(IV key, path | 0x00 | SHA-256 of the file). The same
+  file always gives the same bytes, so the server can compare what it fetches again.
+- Ciphertext: AES-256-CTR of the file, from libcrypto, the OpenSSL library of Python.
+- Tag: HMAC-SHA256(authentication key, header | length of the path (2 bytes) | path |
+  ciphertext). It binds the content to the path.
+scripts/eck-pull-copy.py decrypts with the same rules.
 """
 
+import base64
+import ctypes
 import fcntl
+import hashlib
+import hmac
 import json
 import os
 import re
@@ -38,15 +57,115 @@ SELF_STAT = Path("/proc/self/stat")
 PID1_STAT = Path("/proc/1/stat")
 LOCK = ".lock"
 PARTIAL = ".part"
+CURRENT = "current"
 EPOCH = re.compile(r"[0-9a-f]{32}")
 RETRY_SECONDS = 30
 # Within a large file, send checks the window again after this many bytes.
 CHECK_BYTES = 64 * 1024 * 1024
 WINDOW_ENDED = 3
+KEY_FILE = Path("/etc/export-key/key")
+MAGIC = b"ECK1"
+HEADER = 4 + 8 + 16
+TAG = 32
+OVERHEAD = HEADER + TAG
+CHUNK = 1024 * 1024
 
 
 class WindowEnded(Exception):
     pass
+
+
+def libcrypto() -> ctypes.CDLL:
+    """The OpenSSL library that Python uses for hashlib."""
+    import _hashlib  # noqa: F401  (maps the library into the process)
+
+    paths = []
+    try:
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                path = line.split()[-1]
+                if path.startswith("/") and "libcrypto" in path and path not in paths:
+                    paths.append(path)
+    except OSError:
+        pass
+    paths += [
+        "libcrypto.so.3",
+        "libcrypto.so.1.1",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+    ]
+    for path in paths:
+        try:
+            library = ctypes.CDLL(path)
+        except OSError:
+            continue
+        if hasattr(library, "EVP_aes_256_ctr"):
+            library.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            library.EVP_CIPHER_CTX_new.argtypes = []
+            library.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            library.EVP_aes_256_ctr.restype = ctypes.c_void_p
+            library.EVP_aes_256_ctr.argtypes = []
+            library.EVP_EncryptInit_ex.restype = ctypes.c_int
+            library.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p] * 3 + [
+                ctypes.c_char_p
+            ] * 2
+            library.EVP_EncryptUpdate.restype = ctypes.c_int
+            library.EVP_EncryptUpdate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            return library
+    raise OSError("no OpenSSL library with AES-256-CTR")
+
+
+class Ctr:
+    """AES-256-CTR. Encryption and decryption are the same operation."""
+
+    library = None
+
+    def __init__(self, key: bytes, iv: bytes):
+        Ctr.library = Ctr.library or libcrypto()
+        self.context = Ctr.library.EVP_CIPHER_CTX_new()
+        cipher = Ctr.library.EVP_aes_256_ctr()
+        if (
+            not self.context
+            or Ctr.library.EVP_EncryptInit_ex(self.context, cipher, None, key, iv) != 1
+        ):
+            raise OSError("AES-256-CTR could not start")
+
+    def update(self, data: bytes) -> bytes:
+        out = ctypes.create_string_buffer(len(data) + 16)
+        length = ctypes.c_int(0)
+        if (
+            Ctr.library.EVP_EncryptUpdate(
+                self.context, out, ctypes.byref(length), data, len(data)
+            )
+            != 1
+        ):
+            raise OSError("AES-256-CTR failed")
+        return out.raw[: length.value]
+
+    def __del__(self):
+        if getattr(self, "context", None):
+            Ctr.library.EVP_CIPHER_CTX_free(self.context)
+
+
+class Keys:
+    def __init__(self, key: bytes):
+        self.encryption = hmac.digest(key, b"eck-export encryption", "sha256")
+        self.authentication = hmac.digest(key, b"eck-export authentication", "sha256")
+        self.iv = hmac.digest(key, b"eck-export iv", "sha256")
+        self.id = hmac.digest(key, b"eck-export key id", "sha256")[:8]
+
+
+def read_keys() -> Keys:
+    key = base64.b64decode(KEY_FILE.read_text().strip(), validate=True)
+    if len(key) != 32:
+        raise ValueError("the key is not 32 bytes")
+    return Keys(key)
 
 
 def try_lock(path: Path) -> int | None:
@@ -160,6 +279,11 @@ def list_files(base: Path) -> int:
     if not base.is_dir():
         print(f"{base} does not exist: no copy yet", file=sys.stderr)
         return 1
+    try:
+        keys = read_keys()
+    except (OSError, ValueError) as error:
+        print(f"No valid key in {KEY_FILE}: {error}", file=sys.stderr)
+        return 1
 
     def fail(error: OSError) -> None:
         raise error
@@ -172,11 +296,12 @@ def list_files(base: Path) -> int:
             info = path.lstat()
             # Regular files only, as send accepts.
             if exported(relative) and stat.S_ISREG(info.st_mode):
-                lines.append(f"{info.st_size}\t{relative}")
+                size = info.st_size + (0 if str(relative) == CURRENT else OVERHEAD)
+                lines.append(f"{size}\t{relative}")
     if ready_state(state["epoch"]) is None:
         print("The window ended during the list", file=sys.stderr)
         return WINDOW_ENDED
-    header = f"epoch\t{state['epoch']}\n"
+    header = f"epoch\t{state['epoch']}\nkey\t{keys.id.hex()}\n"
     sys.stdout.write(header + "".join(f"{line}\n" for line in sorted(lines)))
     return 0
 
@@ -218,9 +343,61 @@ class Checked:
         return data
 
 
+class Encrypted:
+    """A file of the copy as it is sent: header, ciphertext and tag. Checks the window while it
+    is read. tarfile reads exactly the size that list gave."""
+
+    def __init__(self, path: Path, name: str, keys: Keys, epoch: str):
+        self.epoch = epoch
+        self.unchecked = 0
+        digest = hashlib.sha256()
+        with open(path, "rb") as file:
+            for chunk in iter(lambda: file.read(CHUNK), b""):
+                digest.update(chunk)
+                self.count(len(chunk))
+        encoded = name.encode()
+        iv = hmac.digest(keys.iv, encoded + b"\0" + digest.digest(), "sha256")[:16]
+        header = MAGIC + keys.id + iv
+        length = len(encoded).to_bytes(2, "big")
+        self.mac = hmac.new(keys.authentication, header + length + encoded, "sha256")
+        self.cipher = Ctr(keys.encryption, iv)
+        self.file = open(path, "rb")
+        self.buffer = bytearray(header)
+        self.ended = False
+
+    def count(self, size: int) -> None:
+        self.unchecked += size
+        if self.unchecked >= CHECK_BYTES:
+            self.unchecked = 0
+            check(self.epoch)
+
+    def read(self, size: int = -1) -> bytes:
+        while (size < 0 or len(self.buffer) < size) and not self.ended:
+            chunk = self.file.read(CHUNK)
+            if chunk:
+                encrypted = self.cipher.update(chunk)
+                self.mac.update(encrypted)
+                self.buffer += encrypted
+                self.count(len(chunk))
+            else:
+                self.buffer += self.mac.digest()
+                self.ended = True
+                self.file.close()
+        if size < 0:
+            size = len(self.buffer)
+        data = bytes(self.buffer[:size])
+        del self.buffer[:size]
+        return data
+
+
 def send(base: Path, epoch: str) -> int:
     if ready_state(epoch) is None:
         print("Not ready, or the window of another list: list again", file=sys.stderr)
+        return 1
+    try:
+        keys = read_keys()
+    except (OSError, ValueError) as error:
+        print(f"No valid key in {KEY_FILE}: {error}", file=sys.stderr)
         return 1
     requested = [line.rstrip("\n") for line in sys.stdin if line.strip()]
     files = []
@@ -237,8 +414,12 @@ def send(base: Path, epoch: str) -> int:
             for path, name in files:
                 check(epoch)
                 info = tar.gettarinfo(path, arcname=name)
-                with open(path, "rb") as file:
-                    tar.addfile(info, Checked(file, epoch))
+                if name == CURRENT:
+                    with open(path, "rb") as file:
+                        tar.addfile(info, Checked(file, epoch))
+                else:
+                    info.size += OVERHEAD
+                    tar.addfile(info, Encrypted(path, name, keys, epoch))
             # The window is still open, so every file was read in it. If it is not, the
             # stream gets no end marker.
             check(epoch)

@@ -70,6 +70,10 @@ spec:
       name: eck-snapshot-copy-user
       namespace: elastic-system
       jsonPointers: [/data/password]
+    - kind: Secret
+      name: eck-snapshot-export-key
+      namespace: elastic-system
+      jsonPointers: [/data/key]
     # The off-site pull scales it (README, "Off-site copy").
     - group: apps
       kind: StatefulSet

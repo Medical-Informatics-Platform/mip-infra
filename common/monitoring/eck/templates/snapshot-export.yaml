@@ -6,9 +6,9 @@
 # scales the StatefulSet to 1, reads the copy through kubectl exec in the pod
 # {{ .Release.Name }}-snapshot-export-0, and scales it back to 0, with the account of
 # base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml, applied by hand. The pod mounts
-# only the copy, read-only. It has no token, no Secret and no network (NetworkPolicy below). An
-# admission policy in that file allows the account only the commands list and send
-# (files/snapshot_export.py).
+# the copy, read-only, and the key that send encrypts the files with. It has no token and no
+# network (NetworkPolicy below). An admission policy in that file allows the account only the
+# commands list and send (files/snapshot_export.py), which never output the key.
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -85,6 +85,9 @@ spec:
               mountPath: /run/export
             - name: tmp
               mountPath: /tmp
+            - name: key
+              mountPath: /etc/export-key
+              readOnly: true
       volumes:
         - name: script
           configMap:
@@ -102,6 +105,13 @@ spec:
         - name: tmp
           emptyDir:
             sizeLimit: 64Mi
+        - name: key
+          secret:
+            secretName: {{ .Release.Name }}-snapshot-export-key
+            defaultMode: 0444
+            items:
+              - key: key
+                path: key
 ---
 # No traffic in or out of the export pod. kubectl exec does not use the pod network.
 apiVersion: networking.k8s.io/v1
@@ -118,4 +128,30 @@ spec:
       app.kubernetes.io/name: {{ .Release.Name }}-snapshot-export
       app.kubernetes.io/instance: {{ .Release.Name }}
   policyTypes: [Ingress, Egress]
+---
+{{- /* The key that the export pod encrypts the copy with (files/snapshot_export.py). Made at
+the first install and kept: Helm reuses it (lookup), Argo CD leaves it alone (ignoreDifferences
+in common/monitoring/eck-stack.yaml), and neither deletes it. */}}
+{{- $keySecret := printf "%s-snapshot-export-key" .Release.Name }}
+{{- $existing := lookup "v1" "Secret" $ns $keySecret }}
+{{- $key := randBytes 32 }}
+{{- if and $existing $existing.data $existing.data.key }}
+{{- $key = $existing.data.key | b64dec }}
+{{- end }}
+# The key of the off-site copy. Without it nobody can read that copy: keep it in a password
+# manager (README, "Off-site copy").
+apiVersion: v1
+kind: Secret
+metadata:
+  name: {{ $keySecret }}
+  namespace: {{ $ns }}
+  labels:
+    app.kubernetes.io/name: {{ .Release.Name }}-snapshot-export
+    app.kubernetes.io/instance: {{ .Release.Name }}
+  annotations:
+    helm.sh/resource-policy: keep
+    argocd.argoproj.io/sync-options: Prune=false,Delete=false
+type: Opaque
+data:
+  key: {{ $key | b64enc }}
 {{- end }}

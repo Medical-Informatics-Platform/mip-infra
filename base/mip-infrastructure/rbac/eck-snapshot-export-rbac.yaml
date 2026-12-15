@@ -11,8 +11,9 @@
 # - read the pod eck-snapshot-export-0 and wait for it;
 # - run two commands in that pod with kubectl exec (kubectl 1.30 or later): list, and send with
 #   the epoch that list printed. The admission policy at the end refuses any other command.
-# The pod mounts only the copy, read-only, and has no token, no Secret and no network. So the
-# account can read the copy and nothing else: no Secret, no other pod, no Elasticsearch.
+# The pod mounts the copy, read-only, and the encryption key. It has no token and no network.
+# send encrypts every file it sends, and neither command outputs the key. So the account gets
+# the copy, encrypted, and nothing else: no Secret, no other pod, no Elasticsearch.
 #
 # Misuse: whoever holds the token can start export windows back to back, and so delay the copy
 # and stage jobs. The platform health job reports a copy job without success for 36 hours. If

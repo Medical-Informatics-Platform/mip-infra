@@ -9,10 +9,11 @@ Usage:
       Pull into <target>, with the kubeconfig in KUBECONFIG. ACCEPT_LINEAGE=<lineage> lets
       the current lineage move to <lineage>.
   eck-pull-copy.py view <target> <lineage> <directory> [<time>]
-      Make <directory> a repository to restore from: hard links to the files of <lineage>
-      that the pulls up to <time> added, or all pulls without <time>. Each file is checked
-      against its sha256 in the journal. <time> is the time in the name of a journal in
-      <target>/.pulls, such as 20261214T100000Z.
+      Make <directory> a repository to restore from: the files of <lineage> that the pulls up
+      to <time> added, or all pulls without <time>, decrypted. Each file is checked against
+      its sha256 in the journal and against its tag. <time> is the time in the name of a
+      journal in <target>/.pulls, such as 20261214T100000Z. Asks for the key, or reads it
+      from the file in KEY_FILE.
 
 Settings in the environment: NAMESPACE (elastic-system), STATEFULSET (eck-snapshot-export),
 WAIT_MINUTES (60: how long to wait for the export pod, which waits for a copy or stage job).
@@ -35,6 +36,11 @@ generation of each lineage that both have, and the content of their newest gener
 some random older files. The copy never rewrites a file, so a difference means a change or
 damage. A file that the copy lists with another size counts the same.
 
+The export pod encrypts every file but `current` with a key that stays in the cluster
+(files/snapshot_export.py has the format). The target holds no readable log: only file names,
+sizes and encrypted content. A pull takes only files with the header of the key in its
+journal; another key is a problem, as the earlier pulls need the earlier key.
+
 A pull with a problem changes nothing in the target. A successful pull writes a journal,
 <target>/.pulls/<time>-01.json, with the current lineage and the size and sha256 of each file
 it added, and then <target>/.last-pull. Alert when .last-pull is older than two days.
@@ -42,10 +48,14 @@ it added, and then <target>/.last-pull. Alert when .last-pull is older than two 
 
 from __future__ import annotations
 
+import base64
+import ctypes
 import errno
 import fcntl
 import filecmp
+import getpass
 import hashlib
+import hmac
 import json
 import os
 import random
@@ -74,6 +84,11 @@ LINEAGE = re.compile(r"[A-Za-z0-9_-]{1,64}(\.[0-9]{1,6})?")
 GENERATION = re.compile(r"index-([0-9]{1,18})")
 TIME = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 CHUNK = 1024 * 1024
+KEY_ID = re.compile(r"[0-9a-f]{16}")
+MAGIC = b"ECK1"
+HEADER = 4 + 8 + 16
+TAG = 32
+OVERHEAD = HEADER + TAG
 # What each pull fetches again to compare: the newest generations of each lineage that the
 # target and the copy both have, and random older files within a size budget.
 CHECK_GENERATIONS = 5
@@ -128,17 +143,23 @@ def parse_list(output: str) -> tuple[str, dict[str, int]]:
     epoch = lines[0].split("\t", 1)[1]
     if not EPOCH.fullmatch(epoch):
         raise Failed(f"the epoch {epoch!r} is not valid")
+    if len(lines) < 2 or not lines[1].startswith("key\t"):
+        raise Failed("the list of the export pod has no key id")
+    key = lines[1].split("\t", 1)[1]
+    if not KEY_ID.fullmatch(key):
+        raise Failed(f"the key id {key!r} is not valid")
     inventory: dict[str, int] = {}
-    for line in lines[1:]:
+    for line in lines[2:]:
         size, _, path = line.partition("\t")
-        if not size.isdigit() or not valid_path(path) or path in inventory:
+        valid = size.isdigit() and valid_path(path) and path not in inventory
+        if not valid or (path != CURRENT and int(size) < OVERHEAD):
             raise Failed(
                 f"the list of the export pod has an entry that is not valid: {line!r}"
             )
         inventory[path] = int(size)
     if CURRENT not in inventory:
         raise Failed("the copy has no current lineage yet")
-    return epoch, inventory
+    return epoch, key, inventory
 
 
 def local_files(target: Path) -> dict[str, int]:
@@ -168,10 +189,11 @@ def journals(target: Path) -> list[Path]:
     return sorted((target / JOURNAL).glob("*.json"))
 
 
-def journal_current(target: Path) -> str | None:
-    """The current lineage of the target: the one in its newest journal."""
+def newest_journal(target: Path) -> dict:
+    """The newest journal: the current lineage and the key of the target. Empty before the
+    first pull."""
     found = journals(target)
-    return json.loads(found[-1].read_text())["current"] if found else None
+    return json.loads(found[-1].read_text()) if found else {}
 
 
 def sync(path: Path) -> None:
@@ -198,17 +220,11 @@ def write_new(path: Path, source) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def sha256_of(path: Path) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as file:
-        for chunk in iter(lambda: file.read(CHUNK), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
-
-
-def receive(stream, wanted: dict[str, int], staging: Path) -> dict[str, str]:
+def receive(stream, wanted: dict[str, int], staging: Path, key: str) -> dict[str, str]:
     """Writes the files of a tar stream into staging, and returns their sha256. Fails on
-    anything but the wanted regular files with their listed sizes."""
+    anything but the wanted regular files with their listed sizes, and on a file that does not
+    start with the header of the key."""
+    header = MAGIC + bytes.fromhex(key)
     hashes: dict[str, str] = {}
     now = time.time()
     with tarfile.open(fileobj=stream, mode="r|") as tar:
@@ -230,6 +246,10 @@ def receive(stream, wanted: dict[str, int], staging: Path) -> dict[str, str]:
             size, hashes[name] = write_new(path, tar.extractfile(member))
             if size != member.size:
                 raise Failed(f"the transfer of {name!r} is incomplete")
+            if name != CURRENT:
+                with open(path, "rb") as file:
+                    if file.read(len(header)) != header:
+                        raise Failed(f"{name!r} is not encrypted with the key {key}")
             # The time of the copy, for the retention on the server, never in the future.
             mtime = min(member.mtime, now)
             os.utime(path, (mtime, mtime))
@@ -424,7 +444,7 @@ class Source:
             *command,
         ]
 
-    def list(self) -> tuple[str, dict[str, int]]:
+    def list(self) -> tuple[str, str, dict[str, int]]:
         result = subprocess.run(self.exec_args("list"), capture_output=True)
         if result.returncode != 0:
             message = result.stderr.decode(errors="replace").strip()
@@ -432,7 +452,7 @@ class Source:
         return parse_list(result.stdout.decode())
 
     def fetch(
-        self, epoch: str, wanted: dict[str, int], staging: Path
+        self, epoch: str, key: str, wanted: dict[str, int], staging: Path
     ) -> dict[str, str]:
         process = subprocess.Popen(
             self.exec_args("send", epoch, stdin=True),
@@ -458,7 +478,7 @@ class Source:
         error: Exception | None = None
         hashes: dict[str, str] = {}
         try:
-            hashes = receive(process.stdout, wanted, staging)
+            hashes = receive(process.stdout, wanted, staging, key)
         except (Failed, tarfile.TarError) as caught:
             error = caught
         except BaseException:
@@ -505,14 +525,21 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
     warnings: list[str] = []
     local = local_files(target)
     present = {lineage_of(path) for path in local} | lineage_directories(target)
-    old_current = journal_current(target)
+    last = newest_journal(target)
+    old_current = last.get("current")
     wanted: dict[str, int] = {}
     hashes: dict[str, str] = {}
 
     try:
         source.start()
-        epoch, inventory = source.list()
-        source.fetch(epoch, {CURRENT: inventory[CURRENT]}, staging)
+        epoch, key, inventory = source.list()
+        if last.get("key") not in (None, key):
+            raise Failed(
+                f"the key in the cluster changed from {last['key']} to {key}. The pulls in"
+                f" {target} need the key {last['key']}: keep it, and pull into a new"
+                " directory"
+            )
+        source.fetch(epoch, key, {CURRENT: inventory[CURRENT]}, staging)
         copy_current = (staging / CURRENT).read_text().strip()
         if not LINEAGE.fullmatch(copy_current):
             raise Failed(
@@ -582,7 +609,7 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
         problems += found
         if chosen:
             checked = staging / CHECKED
-            source.fetch(epoch, {path: inventory[path] for path in chosen}, checked)
+            source.fetch(epoch, key, {p: inventory[p] for p in chosen}, checked)
             for path in chosen:
                 if not filecmp.cmp(checked / path, target / path, shallow=False):
                     problems.append(
@@ -593,7 +620,7 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
         print(f"Files compared: {len(chosen)}")
         print(f"Files to pull: {0 if problems else len(wanted)}")
         if wanted and not problems:
-            hashes = source.fetch(epoch, wanted, staging)
+            hashes = source.fetch(epoch, key, wanted, staging)
     finally:
         source.stop()
 
@@ -610,6 +637,7 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
     now = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
     entry = {
         "time": now,
+        "key": key,
         "current": current,
         "previous_current": old_current,
         "files": {
@@ -643,7 +671,134 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
     return 0
 
 
-def view(target: Path, lineage: str, directory: Path, until: str | None) -> int:
+def libcrypto() -> ctypes.CDLL:
+    """The OpenSSL library that Python uses for hashlib. As in files/snapshot_export.py."""
+    import _hashlib  # noqa: F401  (maps the library into the process)
+
+    paths = []
+    try:
+        with open("/proc/self/maps") as maps:
+            for line in maps:
+                path = line.split()[-1]
+                if path.startswith("/") and "libcrypto" in path and path not in paths:
+                    paths.append(path)
+    except OSError:
+        pass
+    paths += [
+        "libcrypto.so.3",
+        "libcrypto.so.1.1",
+        "/opt/homebrew/opt/openssl@3/lib/libcrypto.3.dylib",
+        "/usr/local/opt/openssl@3/lib/libcrypto.3.dylib",
+    ]
+    for path in paths:
+        try:
+            library = ctypes.CDLL(path)
+        except OSError:
+            continue
+        if hasattr(library, "EVP_aes_256_ctr"):
+            library.EVP_CIPHER_CTX_new.restype = ctypes.c_void_p
+            library.EVP_CIPHER_CTX_new.argtypes = []
+            library.EVP_CIPHER_CTX_free.argtypes = [ctypes.c_void_p]
+            library.EVP_aes_256_ctr.restype = ctypes.c_void_p
+            library.EVP_aes_256_ctr.argtypes = []
+            library.EVP_EncryptInit_ex.restype = ctypes.c_int
+            library.EVP_EncryptInit_ex.argtypes = [ctypes.c_void_p] * 3 + [
+                ctypes.c_char_p
+            ] * 2
+            library.EVP_EncryptUpdate.restype = ctypes.c_int
+            library.EVP_EncryptUpdate.argtypes = [
+                ctypes.c_void_p,
+                ctypes.c_char_p,
+                ctypes.POINTER(ctypes.c_int),
+                ctypes.c_char_p,
+                ctypes.c_int,
+            ]
+            return library
+    raise OSError("no OpenSSL library with AES-256-CTR")
+
+
+class Ctr:
+    """AES-256-CTR. Encryption and decryption are the same operation."""
+
+    library = None
+
+    def __init__(self, key: bytes, iv: bytes):
+        Ctr.library = Ctr.library or libcrypto()
+        self.context = Ctr.library.EVP_CIPHER_CTX_new()
+        cipher = Ctr.library.EVP_aes_256_ctr()
+        if (
+            not self.context
+            or Ctr.library.EVP_EncryptInit_ex(self.context, cipher, None, key, iv) != 1
+        ):
+            raise OSError("AES-256-CTR could not start")
+
+    def update(self, data: bytes) -> bytes:
+        out = ctypes.create_string_buffer(len(data) + 16)
+        length = ctypes.c_int(0)
+        if (
+            Ctr.library.EVP_EncryptUpdate(
+                self.context, out, ctypes.byref(length), data, len(data)
+            )
+            != 1
+        ):
+            raise OSError("AES-256-CTR failed")
+        return out.raw[: length.value]
+
+    def __del__(self):
+        if getattr(self, "context", None):
+            Ctr.library.EVP_CIPHER_CTX_free(self.context)
+
+
+class Keys:
+    def __init__(self, key: bytes):
+        self.encryption = hmac.digest(key, b"eck-export encryption", "sha256")
+        self.authentication = hmac.digest(key, b"eck-export authentication", "sha256")
+        self.id = hmac.digest(key, b"eck-export key id", "sha256")[:8]
+
+
+def read_key() -> Keys:
+    """The key, from the file in KEY_FILE, or typed in. It is not saved."""
+    path = os.environ.get("KEY_FILE")
+    text = Path(path).read_text() if path else getpass.getpass("Key: ")
+    try:
+        key = base64.b64decode(text.strip(), validate=True)
+    except ValueError:
+        key = b""
+    if len(key) != 32:
+        raise Failed("the key is not 32 bytes in base64")
+    return Keys(key)
+
+
+def decrypt(source: Path, final: Path, name: str, keys: Keys) -> tuple[str, bool]:
+    """Writes the decrypted file to final. Returns the sha256 of the encrypted file, and
+    whether it is complete, of this key, and its tag right."""
+    digest = hashlib.sha256()
+    encoded = name.encode()
+    remaining = source.stat().st_size - OVERHEAD
+    with open(source, "rb") as file, open(final, "xb") as out:
+        header = file.read(HEADER)
+        digest.update(header)
+        if remaining < 0 or header[: len(MAGIC) + 8] != MAGIC + keys.id:
+            return digest.hexdigest(), False
+        length = len(encoded).to_bytes(2, "big")
+        mac = hmac.new(keys.authentication, header + length + encoded, "sha256")
+        cipher = Ctr(keys.encryption, header[len(MAGIC) + 8 :])
+        while remaining > 0:
+            chunk = file.read(min(CHUNK, remaining))
+            if not chunk:
+                break
+            digest.update(chunk)
+            mac.update(chunk)
+            out.write(cipher.update(chunk))
+            remaining -= len(chunk)
+        tag = file.read(TAG)
+        digest.update(tag)
+    return digest.hexdigest(), remaining == 0 and hmac.compare_digest(mac.digest(), tag)
+
+
+def view(
+    target: Path, lineage: str, directory: Path, until: str | None, keys: Keys
+) -> int:
     if not LINEAGE.fullmatch(lineage):
         raise Failed(f"{lineage!r} is not a lineage name")
     if until is not None and not TIME.fullmatch(until):
@@ -654,8 +809,14 @@ def view(target: Path, lineage: str, directory: Path, until: str | None) -> int:
     for journal in journals(target):
         if until is not None and journal.name[:16] > until:
             break
-        for path, info in json.loads(journal.read_text())["files"].items():
+        entry = json.loads(journal.read_text())
+        for path, info in entry["files"].items():
             if lineage_of(path) == lineage:
+                if entry.get("key") != keys.id.hex():
+                    raise Failed(
+                        f"{journal.name} took files of {lineage} with the key"
+                        f" {entry.get('key')}, not with this one ({keys.id.hex()})"
+                    )
                 files[path] = info
     if not files:
         raise Failed(f"no pull added a file of {lineage} up to that time")
@@ -663,13 +824,24 @@ def view(target: Path, lineage: str, directory: Path, until: str | None) -> int:
     damaged = []
     for path, info in sorted(files.items()):
         source = target / path
-        if not source.is_file() or sha256_of(source) != info["sha256"]:
+        final = directory / path.split("/", 1)[1]
+        final.parent.mkdir(parents=True, exist_ok=True)
+        partial = final.with_name(f".{final.name}.partial")
+        if not source.is_file():
             damaged.append(path)
             continue
-        link_new(source, directory / path.split("/", 1)[1])
+        sha256, right = decrypt(source, partial, path, keys)
+        if sha256 != info["sha256"] or not right:
+            partial.unlink()
+            damaged.append(path)
+            continue
+        os.rename(partial, final)
     for path in damaged[:20]:
-        print(f"PROBLEM: {path} is missing in the target or does not match its journal")
-    print(f"{len(files) - len(damaged)} files of {lineage} in {directory}")
+        print(
+            f"PROBLEM: {path} is missing in the target, does not match its journal, or"
+            " has a wrong tag"
+        )
+    print(f"{len(files) - len(damaged)} files of {lineage} in {directory}, decrypted")
     return 1 if damaged else 0
 
 
@@ -683,7 +855,7 @@ def main() -> int:
             return pull(Source(), Path(args[0]), accept)
         if len(args) in (4, 5) and args[0] == "view":
             until = args[4] if len(args) == 5 else None
-            return view(Path(args[1]), args[2], Path(args[3]), until)
+            return view(Path(args[1]), args[2], Path(args[3]), until, read_key())
     except (Failed, OSError, subprocess.CalledProcessError) as error:
         print(f"PROBLEM: {error}", file=sys.stderr)
         return 1

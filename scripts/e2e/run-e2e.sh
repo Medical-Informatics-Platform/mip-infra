@@ -520,7 +520,7 @@ MANIFEST
   kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml"
   retry 10 2 "the token of the puller was not created" bash -c \
     "kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | grep -q ."
-  local puller=$WORKDIR/puller-kubeconfig admin token
+  local puller=$WORKDIR/puller-kubeconfig admin token key lineage
   token=$(kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | base64 -d)
   kubectl config view --raw --minify >"$puller"
   admin=$(KUBECONFIG=$puller kubectl config view -o jsonpath='{.users[0].name}')
@@ -535,6 +535,16 @@ MANIFEST
   echo "$out"
   [[ -s $WORKDIR/offsite/.last-pull ]] || fail "the pull wrote no .last-pull"
   compgen -G "$WORKDIR/offsite/.pulls/*-01.json" >/dev/null || fail "the pull wrote no journal"
+  # The server gets the copy encrypted, and view decrypts it with the key of the cluster.
+  if grep -rlq '"snapshots"' "$WORKDIR/offsite" --exclude-dir=.pulls; then
+    fail "a pulled generation is in clear"
+  fi
+  key=$(kubectl -n elastic-system get secret eck-snapshot-export-key -o jsonpath='{.data.key}' | base64 -d)
+  lineage=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["current"])' "$WORKDIR/offsite/.last-pull")
+  printf '%s' "$key" | KEY_FILE=/dev/stdin python3 "$REPO_ROOT/scripts/eck-pull-copy.py" \
+    view "$WORKDIR/offsite" "$lineage" "$WORKDIR/offsite-restore" || fail "view could not decrypt the pull"
+  grep -lq '"snapshots"' "$WORKDIR/offsite-restore"/index-* || fail "view gave no generation in clear"
+  echo "OK: the pull is encrypted, and view decrypts it with the key of the cluster"
   out=$(KUBECONFIG=$puller python3 "$REPO_ROOT/scripts/eck-pull-copy.py" "$WORKDIR/offsite" 2>&1) \
     || { echo "$out"; fail "the second off-site pull failed"; }
   grep -qx 'Files to pull: 0' <<<"$out" || fail "the second pull fetched files again: $out"
