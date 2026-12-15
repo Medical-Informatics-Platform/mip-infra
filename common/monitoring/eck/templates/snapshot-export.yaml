@@ -6,8 +6,9 @@
 # scales the StatefulSet to 1, reads the copy through kubectl exec in the pod
 # {{ .Release.Name }}-snapshot-export-0, and scales it back to 0, with the account of
 # base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml, applied by hand. The pod mounts
-# only the copy, read-only. It has no token, no Secret and no network (NetworkPolicy below), so
-# a command run in it can read the copy and nothing else (files/snapshot_export.py).
+# only the copy, read-only. It has no token, no Secret and no network (NetworkPolicy below). An
+# admission policy in that file allows the account only the commands list and send
+# (files/snapshot_export.py).
 apiVersion: apps/v1
 kind: StatefulSet
 metadata:
@@ -61,8 +62,9 @@ spec:
           # Ready while it holds the locks of the copy and stage jobs.
           readinessProbe:
             exec:
-              command: [test, -e, /run/export/ready]
+              command: [python, /etc/lifecycle/snapshot_export.py, ready]
             periodSeconds: 5
+            timeoutSeconds: 5
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

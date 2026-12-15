@@ -530,16 +530,28 @@ MANIFEST
   if KUBECONFIG=$puller kubectl -n elastic-system get secrets >/dev/null 2>&1; then
     fail "the puller can read Secrets"
   fi
-  out=$(KUBECONFIG=$puller "$REPO_ROOT/scripts/eck-pull-copy.sh" "$WORKDIR/offsite") \
+  out=$(KUBECONFIG=$puller python3 "$REPO_ROOT/scripts/eck-pull-copy.py" "$WORKDIR/offsite" 2>&1) \
     || { echo "$out"; fail "the off-site pull failed"; }
   echo "$out"
-  [[ -s $WORKDIR/offsite/current && -s $WORKDIR/offsite/.last-pull ]] || fail "the pull left no copy"
-  out=$(KUBECONFIG=$puller "$REPO_ROOT/scripts/eck-pull-copy.sh" "$WORKDIR/offsite") \
+  [[ -s $WORKDIR/offsite/.last-pull ]] || fail "the pull wrote no .last-pull"
+  compgen -G "$WORKDIR/offsite/.pulls/*-01.json" >/dev/null || fail "the pull wrote no journal"
+  out=$(KUBECONFIG=$puller python3 "$REPO_ROOT/scripts/eck-pull-copy.py" "$WORKDIR/offsite" 2>&1) \
     || { echo "$out"; fail "the second off-site pull failed"; }
-  grep -qx 'Files to pull: 1' <<<"$out" || fail "the second pull copied more than the file current: $out"
+  grep -qx 'Files to pull: 0' <<<"$out" || fail "the second pull fetched files again: $out"
   [[ $(kubectl -n elastic-system get statefulset eck-snapshot-export -o jsonpath='{.spec.replicas}') == 0 ]] \
     || fail "the pull did not scale the export StatefulSet back to 0"
-  echo "OK: the puller pulled the copy, then only what changed, and stopped the export pod"
+  echo "OK: the puller pulled the copy, then nothing new, and stopped the export pod"
+  # The admission policy lets the puller run only list and send in the export pod.
+  KUBECONFIG=$puller kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=1 >/dev/null
+  retry 30 2 "the export pod did not get ready" bash -c "kubectl -n elastic-system get pod eck-snapshot-export-0 \
+    -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qx True"
+  if out=$(KUBECONFIG=$puller kubectl -n elastic-system exec -c export eck-snapshot-export-0 -- id 2>&1); then
+    fail "the puller could run another command in the export pod"
+  fi
+  grep -q eck-snapshot-puller-exec <<<"$out" || fail "another command refused for another reason: $out"
+  KUBECONFIG=$puller kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=0 >/dev/null
+  kubectl -n elastic-system wait --for=delete pod/eck-snapshot-export-0 --timeout=120s
+  echo "OK: the puller can run no other command in the export pod"
 
   step "Verify a restore from the copy"
   run_job eck-snapshot-stage "e2e-snapshot-list-$run" 300 ACTION=list

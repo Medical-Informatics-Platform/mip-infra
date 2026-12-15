@@ -9,9 +9,14 @@
 # - scale the StatefulSet eck-snapshot-export (its scale subresource holds nothing but the
 #   number of replicas), and read it;
 # - read the pod eck-snapshot-export-0 and wait for it;
-# - run commands in that pod with kubectl exec (kubectl 1.30 or later).
+# - run two commands in that pod with kubectl exec (kubectl 1.30 or later): list, and send with
+#   the epoch that list printed. The admission policy at the end refuses any other command.
 # The pod mounts only the copy, read-only, and has no token, no Secret and no network. So the
 # account can read the copy and nothing else: no Secret, no other pod, no Elasticsearch.
+#
+# Misuse: whoever holds the token can start export windows back to back, and so delay the copy
+# and stage jobs. The platform health job reports a copy job without success for 36 hours. If
+# that happens, delete the RoleBinding eck-snapshot-puller and scale the StatefulSet to 0.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -19,8 +24,8 @@ metadata:
   namespace: elastic-system
 automountServiceAccountToken: false
 ---
-# The token of the server. Kubernetes writes it into the Secret. Read it once, store it only on
-# the server, and delete this Secret and apply the file again to replace the token.
+# Kubernetes writes the token of the server into this Secret. Store the token only on the
+# server. To replace it, delete the Secret and apply the file again.
 apiVersion: v1
 kind: Secret
 metadata:
@@ -68,3 +73,42 @@ subjects:
   - kind: ServiceAccount
     name: eck-snapshot-puller
     namespace: elastic-system
+---
+# The two commands of the export (common/monitoring/eck/files/snapshot_export.py), in its
+# container, without a terminal. No shell and no other process: the account cannot hold the
+# locks of the copy job longer than one window, nor run code in the pod.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: eck-snapshot-puller-exec
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - apiGroups: ['']
+        apiVersions: [v1]
+        operations: [CONNECT]
+        resources: [pods/exec]
+  matchConditions:
+    - name: puller
+      expression: >-
+        request.userInfo.username == 'system:serviceaccount:elastic-system:eck-snapshot-puller'
+  validations:
+    - expression: >-
+        has(object.container) && object.container == 'export'
+        && (!has(object.tty) || !object.tty)
+        && (object.command == ['python', '/etc/lifecycle/snapshot_export.py', 'list']
+        || (size(object.command) == 4
+        && object.command[0] == 'python'
+        && object.command[1] == '/etc/lifecycle/snapshot_export.py'
+        && object.command[2] == 'send'
+        && object.command[3].matches('^[0-9a-f]{32}$')))
+      message: eck-snapshot-puller can only run list and send of snapshot_export.py in the container export
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: eck-snapshot-puller-exec
+spec:
+  policyName: eck-snapshot-puller-exec
+  validationActions: [Deny]

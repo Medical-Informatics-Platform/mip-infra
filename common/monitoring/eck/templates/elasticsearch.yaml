@@ -77,7 +77,7 @@ metadata:
   labels:
 {{ toYaml . | indent 4 }}
 {{- end }}
-  {{- /* Deleting the Argo CD Application leaves Elasticsearch running. Values can override. */}}
+  {{- /* Deleting the Argo CD Application leaves Elasticsearch running. elasticsearch.annotations can change it. */}}
   annotations:
 {{ toYaml (merge (deepCopy (.Values.elasticsearch.annotations | default dict)) (dict "argocd.argoproj.io/sync-options" "Delete=false")) | indent 4 }}
 spec:
