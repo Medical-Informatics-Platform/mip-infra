@@ -103,7 +103,8 @@ spec:
         && object.command[1] == '/etc/lifecycle/snapshot_export.py'
         && object.command[2] == 'send'
         && object.command[3].matches('^[0-9a-f]{32}$')))
-      message: eck-snapshot-puller can only run list and send of snapshot_export.py in the container export
+      message: eck-snapshot-puller can only run list and send of snapshot_export.py
+        in the container export
 ---
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingAdmissionPolicyBinding
