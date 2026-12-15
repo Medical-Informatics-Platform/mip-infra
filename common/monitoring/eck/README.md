@@ -196,6 +196,7 @@ The CronJob `eck-platform-health` (`files/platform_health.py`) checks every 5 mi
 | A remote node is down | A remote cluster that joined Submariner has no connected tunnel at the active gateway. Skipped where Submariner is not installed, and while no gateway runs and no cluster has joined |
 | Elasticsearch is down | ECK reports the health of the Elasticsearch resource as red or unknown |
 | A lifecycle job does not run | The CronJob `eck-lifecycle` has had no successful run for 3 hours, or `eck-snapshot-copy` for 36 hours (`platformHealth.maxHoursWithoutSuccess`), or the CronJob is missing. This covers a job that fails, cannot reach Elasticsearch, or cannot start |
+| An off-site pull did not end | The export pod `eck-snapshot-export-0` has run one hour longer than its window (`lifecycle.copy.export.windowMinutes`). It keeps the copy volume mounted, so a copy or stage job on another node cannot start. See [Pull through Kubernetes](#pull-through-kubernetes) |
 
 A problem is reported when it has lasted 10 minutes (`platformHealth.graceMinutes`). The job log lists it, and the job fails. With `alertNotifier.enabled` and `alertNotifier.teams.enabled`, it also goes to the Teams webhook of the alert notifier, as described for the [lifecycle job](#the-lifecycle-job).
 
@@ -456,7 +457,11 @@ Ceph RBD mirroring of the copy volume to a Ceph cluster at another site is anoth
 
 #### Pull through Kubernetes
 
-The StatefulSet `eck-snapshot-export` has 0 replicas (`lifecycle.copy.export`). The server scales it to 1, and its pod `eck-snapshot-export-0` mounts the copy read-only. When a copy exists and the copy and stage jobs do not run, the pod takes their locks and becomes ready. While it is ready the copy does not change, and the copy and stage jobs fail if they start. After `lifecycle.copy.export.windowMinutes` (240) the pod releases the locks, also when the server never scales it back.
+The StatefulSet `eck-snapshot-export` has 0 replicas (`lifecycle.copy.export`). The server scales it to 1, and its pod `eck-snapshot-export-0` mounts the copy read-only. When a copy exists and the copy and stage jobs do not run, the pod takes their locks and becomes ready. While it is ready the copy does not change, and the copy and stage jobs fail if they start. After `lifecycle.copy.export.windowMinutes` (240) the pod releases the locks, also when the server never scales it back. It still keeps the copy volume mounted, which is ReadWriteOnce: the copy and stage jobs prefer the node of the pod, but on another node they cannot start. When a pull did not end, stop the pod; the platform health job reports it one hour after the window:
+
+```bash
+kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=0
+```
 
 The server uses the account `eck-snapshot-puller` of [`eck-snapshot-export-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml). It can scale that StatefulSet, read its pod, and run two commands in that pod: `list`, and `send` with the epoch that `list` printed. An admission policy in the same file refuses any other command. The pod has no token and no network. It mounts the encryption key, which `list` and `send` never output. Whoever holds the token can still start windows back to back, and so delay the copy and stage jobs. The platform health job reports a copy job without success for 36 hours. If that happens, delete the RoleBinding `eck-snapshot-puller` and scale the StatefulSet to 0.
 
@@ -469,7 +474,9 @@ The server uses the account `eck-snapshot-puller` of [`eck-snapshot-export-rbac.
 
 Each pull also checks that the copy in the cluster still holds what the target holds: the newest generation of each lineage that both have, and the content of their newest generations and of some random older files. The copy never rewrites a file. A difference means that someone changed the copy, or that one side is damaged.
 
-A pull with a problem changes nothing in the target. The next pulls fail too, until the cause is fixed. A damaged file in the target is fetched again once you delete it. A successful pull writes a journal, `<target>/.pulls/<time>-01.json`, with the current lineage, and the size and sha256 of each file it added.
+A pull that finds a problem changes nothing in the target. The next pulls fail too, until the cause is fixed. Otherwise a pull writes a journal, `<target>/.pulls/<time>-01.pending`, with the key, the current lineage, and the size and sha256 of each file it adds. It links the files, then commits the journal as `<time>-01.json`. A pull that stops in between, for example on a full disk, leaves the pending journal; the next pull commits it with the files that arrived, and fetches the rest. Only committed journals count. A pull succeeds only when the current lineage has a generation (index-N) in the target.
+
+A damaged file in the target is fetched again once you delete it, in any lineage, if the copy in the cluster still has it. The pull takes it only with the sha256 that its journal names.
 
 A new file in the current lineage cannot be checked against anything. If someone changed the cluster, a restore can leave out what the later pulls added: `view` builds a repository from the pulls up to a given time (step 4).
 
@@ -506,7 +513,7 @@ After a reinstall of the cluster, the new repository has a new uuid, so its line
    KUBECONFIG=/etc/eck-pull/kubeconfig ACCEPT_LINEAGE=<lineage> python3 /opt/eck-pull/eck-pull-copy.py /srv/eck-offsite
    ```
 
-4. Test a restore. `view` decrypts a lineage into a new directory, and checks each file against its sha256 and its tag. It asks for the key. The directory holds the logs in clear, so do this on a machine that you trust, not on the backup server, with the target copied there or mounted read-only. Then restore from that directory, read-only, in an Elasticsearch of the version `elasticsearch.version`. The integrity check ends with `"result":"pass"`:
+4. Test a restore. `view` decrypts a lineage, and checks each file against its sha256 and its tag. It makes the directory only when every file is right. It asks for the key. The directory holds the logs in clear, so do this on a machine that you trust, not on the backup server, with the target copied there or mounted read-only. Then restore from that directory, read-only, in an Elasticsearch of the version `elasticsearch.version`. The integrity check ends with `"result":"pass"`:
 
    ```bash
    python3 eck-pull-copy.py view /mnt/eck-offsite <lineage> /srv/eck-restore
@@ -515,7 +522,8 @@ After a reinstall of the cluster, the new repository has a new uuid, so its line
      --env node.store.allow_mmap=false --env path.repo=/repository \
      --volume /srv/eck-restore:/repository:ro \
      docker.elastic.co/elasticsearch/elasticsearch:<version>
-   curl -s -X PUT localhost:9200/_snapshot/offsite -H 'Content-Type: application/json' \
+   timeout 180 sh -c 'until curl -fs localhost:9200 >/dev/null; do sleep 2; done'
+   curl -fsS -X PUT localhost:9200/_snapshot/offsite -H 'Content-Type: application/json' \
      -d '{"type": "fs", "settings": {"location": "/repository", "readonly": true}}'
    curl -s -X POST "localhost:9200/_snapshot/offsite/_verify_integrity" | tail -c 200
    curl -s "localhost:9200/_cat/snapshots/offsite?v"

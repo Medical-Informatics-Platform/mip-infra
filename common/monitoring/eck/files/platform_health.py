@@ -214,12 +214,37 @@ def check_cronjobs(kube: Kubernetes, config: dict) -> Problems:
     return problems
 
 
+def check_export_pod(kube: Kubernetes, config: dict) -> Problems:
+    """The export pod of the off-site pull, still running after its window: a pull did not
+    end. The pod keeps the copy volume mounted, so a copy or stage job on another node cannot
+    start."""
+    watch = config.get("exportPod")
+    if not watch:
+        return {}
+    pod = get(
+        kube,
+        f"/api/v1/namespaces/{config['namespace']}/pods/{watch['name']}",
+        missing_ok=True,
+    )
+    if pod is None:
+        return {}
+    since = datetime.fromisoformat(pod["metadata"]["creationTimestamp"])
+    hours = (time.time() - since.timestamp()) / 3600
+    if hours <= watch["maxHours"]:
+        return {}
+    return {
+        "export": f"the pod {watch['name']} has run for {hours:.0f} hours, so a pull did"
+        f" not end: scale the StatefulSet {watch['statefulSet']} to 0"
+    }
+
+
 CHECKS = {
     "nodes": lambda kube, config: check_nodes(kube),
     "federations": check_federations,
     "remote clusters": check_remote_clusters,
     "Elasticsearch": check_elasticsearch,
     "CronJobs": check_cronjobs,
+    "export pod": check_export_pod,
 }
 
 

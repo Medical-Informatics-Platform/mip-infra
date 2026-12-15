@@ -9,8 +9,8 @@
 #
 # Read only, and nothing secret: nodes, namespaces, EndpointSlices (the ready controllers of
 # the federations), the Submariner Gateway and Endpoint objects (the remote clusters), the
-# Elasticsearch resource (its health) and the lifecycle CronJobs (their last success). The only
-# write is the state ConfigMap of the job.
+# Elasticsearch resource (its health), the lifecycle CronJobs (their last success) and the pod
+# of the off-site export (left running). The only write is the state ConfigMap of the job.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: ClusterRole
 metadata:
@@ -58,6 +58,11 @@ rules:
   - apiGroups: [batch]
     resources: [cronjobs]
     resourceNames: [eck-lifecycle, eck-snapshot-copy]
+    verbs: [get]
+  # The export pod of the off-site pull, when a pull leaves it running.
+  - apiGroups: ['']
+    resources: [pods]
+    resourceNames: [eck-snapshot-export-0]
     verbs: [get]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
