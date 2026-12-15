@@ -55,6 +55,10 @@ it.
 {{- $_ := set $spec "containers" $containers }}
 {{- end }}
 {{- $_ := set $podTemplate "spec" $spec }}
+{{- /* ECK writes the node sets back with podTemplate.metadata: {}. Argo CD compares nodeSets as
+one list, so the chart renders the same; otherwise Argo CD and ECK replace each other's list,
+and the Application does not stay Synced. */}}
+{{- if not (hasKey $podTemplate "metadata") }}{{ $_ := set $podTemplate "metadata" dict }}{{ end }}
 {{- $_ := set $nodeSet "podTemplate" $podTemplate }}
 {{- $nodeSets = append $nodeSets $nodeSet }}
 {{- end }}

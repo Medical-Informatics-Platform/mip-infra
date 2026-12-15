@@ -26,8 +26,9 @@ spec:
               config:
                 node.store.allow_mmap: false
               podTemplate:
-                # No empty metadata/labels maps: the ECK operator strips
-                # zero-value fields, leaving Argo CD permanently OutOfSync.
+                # No empty labels or annotations maps: the ECK operator drops
+                # them, and Argo CD would stay OutOfSync. The chart adds the
+                # empty metadata that ECK writes (templates/elasticsearch.yaml).
                 spec:
                   containers:
                     - name: elasticsearch
