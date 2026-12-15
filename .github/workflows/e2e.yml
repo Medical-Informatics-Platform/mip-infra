@@ -121,8 +121,8 @@ jobs:
           rm -f "$tarball" kustomize
       - name: Install yq (pinned + sha256 verified)
         env:
-          YQ_VERSION: v4.54.3
-          YQ_SHA256: 09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4
+          YQ_VERSION: v4.55.1
+          YQ_SHA256: 9712220c831772cd6f82598900dafb30542ba525d0345d8b0b7eda5fe7bd12ee
         run: |
           set -euo pipefail
           tarball=yq_linux_amd64.tar.gz
@@ -174,8 +174,8 @@ jobs:
       # scripts/check-remote-cidrs.sh reads the policies and values with yq.
       - name: Install yq (pinned + sha256 verified)
         env:
-          YQ_VERSION: v4.54.3
-          YQ_SHA256: 09a25baa0e136b8633949e03117fc82cb9e50d10910f988ef17a1305539ebce4
+          YQ_VERSION: v4.55.1
+          YQ_SHA256: 9712220c831772cd6f82598900dafb30542ba525d0345d8b0b7eda5fe7bd12ee
         run: |
           set -euo pipefail
           tarball=yq_linux_amd64.tar.gz
