@@ -234,12 +234,12 @@ def check_export_pod(kube: Kubernetes, config: dict) -> Problems:
     if pod is None:
         return {}
     since = datetime.fromisoformat(pod["metadata"]["creationTimestamp"])
-    hours = (time.time() - since.timestamp()) / 3600
-    if hours <= watch["maxHours"]:
+    minutes = (time.time() - since.timestamp()) / 60
+    if minutes <= watch["maxMinutes"]:
         return {}
     return {
-        "export": f"the pod {watch['name']} has run for {hours:.0f} hours, so a pull did"
-        f" not end: scale the StatefulSet {watch['statefulSet']} to 0"
+        "export": f"the pod {watch['name']} has run for {minutes / 60:.0f} hours, so a pull"
+        f" did not end: scale the StatefulSet {watch['statefulSet']} to 0"
     }
 
 

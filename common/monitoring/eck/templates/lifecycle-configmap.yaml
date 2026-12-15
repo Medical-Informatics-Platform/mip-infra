@@ -49,7 +49,7 @@ that did not end. */}}
 {{- $_ := set $platformHealth "exportPod" (dict
   "name" (printf "%s-snapshot-export-0" .Release.Name)
   "statefulSet" (printf "%s-snapshot-export" .Release.Name)
-  "maxHours" (add1 (div (int $cp.export.windowMinutes) 60))) }}
+  "maxMinutes" (add (int $cp.export.windowMinutes) 60)) }}
 {{- end }}
 {{- $config := dict
   "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)

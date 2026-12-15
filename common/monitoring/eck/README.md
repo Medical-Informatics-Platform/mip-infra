@@ -265,7 +265,7 @@ The admission policy in [`eck-snapshot-admission.yaml`](../../../base/mip-infras
 If a claim was deleted anyway, the old volume stays, Released. The copy keeps the snapshots of the old repository in an older lineage: restore them as in [Restore from the copy](#restore-from-the-copy), with `LINEAGE` set. To bind the old volume to the claim again, with Elasticsearch down meanwhile:
 
 1. An Argo CD administrator pauses automated sync of `eck-stack`, of its parent Application `common-monitoring`, and of the ApplicationSet `mip-infrastructure`; each turns it on again for the other.
-2. Delete the binding `eck-snapshot-claims`, then the new claim. The claim stays Terminating until no pod uses it: delete the Elasticsearch pods (repository claim) and any running copy or stage job (both claims).
+2. Stop the pulls of the off-site server, if there is one: a pull starts the export pod, which mounts the copy claim. Delete the binding `eck-snapshot-claims`, then the new claim. The claim stays Terminating until no pod uses it: delete the Elasticsearch pods (repository claim) and any running copy or stage job (both claims), and scale the StatefulSet `eck-snapshot-export` to 0 (copy claim).
 3. Make the old volume available, and create the claim again bound to it:
 
    ```bash
@@ -275,7 +275,7 @@ If a claim was deleted anyway, the old volume stays, Released. The copy keeps th
    kubectl -n elastic-system get pvc <claim>              # Bound to <volume>
    ```
 
-4. Apply `eck-snapshot-admission.yaml` again, and turn automated sync on again.
+4. Apply `eck-snapshot-admission.yaml` again, turn automated sync on again, and start the pulls again.
 
 ### Commands
 
@@ -448,7 +448,7 @@ The backups do not follow the 3-2-1 rule: 3 copies, on 2 kinds of storage, 1 of 
     -o jsonpath='{.spec.csi.volumeAttributes.pool}/{.spec.csi.volumeAttributes.imageName}{"\n"}'
   ```
 
-- **The server decides what a pull may change.** A pull adds files, and never changes or deletes one: the cluster can be compromised, and older recovery points exist only on the server. Delete on the server by its own rule: files older than 400 days, as the copy does. Storage that cannot overwrite or delete before a date (object lock) is better still.
+- **The server decides what a pull may change.** A pull adds files, and never changes one: the cluster can be compromised, and older recovery points exist only on the server. It deletes by the rule of the copy job: a file that the copy no longer has, and that is older than 400 days. So the server, too, keeps the logs for about one year. Storage that cannot overwrite or delete before a date (object lock) is better still.
 - **Encrypt.** The logs can hold personal data. The export pod encrypts every file with a key that stays in the cluster and in your password manager ([Encryption](#encryption)), so the server holds no readable log. The transfer runs through the Kubernetes API, over TLS.
 - **Watch it.** Alert when the last successful pull is older than two days.
 - **Test a restore.** Now and then, restore a pulled lineage in an Elasticsearch outside the cluster, as in step 4 below.
@@ -463,18 +463,20 @@ The StatefulSet `eck-snapshot-export` has 0 replicas (`lifecycle.copy.export`). 
 kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=0
 ```
 
-The server uses the account `eck-snapshot-puller` of [`eck-snapshot-export-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml). It can scale that StatefulSet, read its pod, and run two commands in that pod: `list`, and `send` with the epoch that `list` printed. An admission policy in the same file refuses any other command. The pod has no token and no network. It mounts the encryption key, which `list` and `send` never output. Whoever holds the token can still start windows back to back, and so delay the copy and stage jobs. The platform health job reports a copy job without success for 36 hours. If that happens, delete the RoleBinding `eck-snapshot-puller` and scale the StatefulSet to 0.
+The server uses the account `eck-snapshot-puller` of [`eck-snapshot-export-rbac.yaml`](../../../base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml). It can scale that StatefulSet to 0 or 1, read its pod, and run two commands in that pod: `list`, and `send` with the epoch that `list` printed. Two admission policies in the same file refuse any other command and any other number of replicas. The pod has no token and no network. It mounts the encryption key, which `list` and `send` never output. Whoever holds the token can still start windows back to back, and so delay the copy and stage jobs. The platform health job reports a copy job without success for 36 hours. If that happens, delete the RoleBinding `eck-snapshot-puller` and scale the StatefulSet to 0.
 
 [`eck-pull-copy.py`](../../../scripts/eck-pull-copy.py) runs on the server, with Python 3.9 or later and kubectl 1.30 or later. The cluster can only add files to the target, never change one:
 
-- A file of the target is never written again or deleted.
-- Only the current lineage receives files. The server keeps the current lineage in its own journal. It moves to another lineage only in a pull with `ACCEPT_LINEAGE` set to that lineage. The other lineages are closed: they keep their files and get no new ones.
+- A file of the target is never written again. A pull deletes a file only when the copy no longer has it and it is older than 400 days (`RETENTION_DAYS`; keep it equal to `lifecycle.copy.keepDays`). The journal names each deletion.
+- Only the current lineage receives new files. The server keeps the current lineage in its own journal. It moves to another lineage only in a pull with `ACCEPT_LINEAGE` set to that lineage. The other lineages are closed: they keep their files and get no new ones.
 - The list and the files come from one window. The pod ends a transfer that outlasts the window, and the pull fails.
 - Files arrive in `<target>/.incoming`. Only regular files that the script asked for, with the listed size, are taken. They are linked into the target after the whole transfer: data files first, index-N generations after.
 
 Each pull also checks that the copy in the cluster still holds what the target holds: the newest generation of each lineage that both have, and the content of their newest generations and of some random older files. The copy never rewrites a file. A difference means that someone changed the copy, or that one side is damaged.
 
-A pull that finds a problem changes nothing in the target. The next pulls fail too, until the cause is fixed. Otherwise a pull writes a journal, `<target>/.pulls/<time>-01.pending`, with the key, the current lineage, and the size and sha256 of each file it adds. It links the files, then commits the journal as `<time>-01.json`. A pull that stops in between, for example on a full disk, leaves the pending journal; the next pull commits it with the files that arrived, and fetches the rest. Only committed journals count. A pull succeeds only when the current lineage has a generation (index-N) in the target.
+A pull first finishes the pending journal of a pull that stopped (below). A pull that then finds a problem in the list or in the files changes nothing in the target. The next pulls fail too, until the cause is fixed. Otherwise a pull writes a journal, `<target>/.pulls/<time>-01.pending`, with the key, the current lineage, the size and sha256 of each file it adds, and the files it deletes. It links the new files, deletes the old ones, then commits the journal as `<time>-01.json`. A pull that stops in between, for example on a full disk, leaves the pending journal. The next pull commits it with the files that arrived. The others stay in it as missing, and that pull fetches them, in any lineage, with the sha256 of the journal. A file that arrived with other content stops the pulls until you delete it. Only committed journals count.
+
+A pull succeeds, and writes `.last-pull`, only when the copy has files of its current lineage, and that lineage has a generation (index-N) in the target. Otherwise it keeps what it took, and fails.
 
 A damaged file in the target is fetched again once you delete it, in any lineage, if the copy in the cluster still has it. The pull takes it only with the sha256 that its journal names.
 
@@ -482,10 +484,21 @@ A new file in the current lineage cannot be checked against anything. If someone
 
 After a reinstall of the cluster, the new repository has a new uuid, so its lineage has a new name. The first pull reports the move and changes nothing. Check that the move is expected, then pull once with `ACCEPT_LINEAGE=<lineage>`. The old lineages stay, closed, with all their files. When a pull reports that the copy names a closed lineage as current, the new installation reuses a lineage name, for example after its repository was restored from an older state. Pull it into a new directory.
 
-1. Apply the account, and read its token and the CA of the cluster. Read the encryption key too, and store it in your password manager, never on the server ([Encryption](#encryption)):
+1. Apply the account, and check that the apply ends without an error. Without the admission policies, the account can run any command in the export pod, and so read the encryption key. Then check the policies: as the account, a scale to 2 and any other command in the pod must be denied, by `eck-snapshot-puller-scale` and `eck-snapshot-puller-exec`:
 
    ```bash
    kubectl apply -f base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml
+   puller=system:serviceaccount:elastic-system:eck-snapshot-puller
+   kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=2 --as "$puller"   # denied
+   kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=1 --as "$puller"
+   until kubectl -n elastic-system get pod eck-snapshot-export-0 >/dev/null 2>&1; do sleep 1; done
+   kubectl -n elastic-system exec eck-snapshot-export-0 --container export --as "$puller" -- id  # denied
+   kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=0 --as "$puller"
+   ```
+
+   If one of them is not denied, delete the RoleBinding `eck-snapshot-puller`, and do not give the token to the server. Then read the token and the CA of the cluster. Read the encryption key too, and store it in your password manager, never on the server ([Encryption](#encryption)):
+
+   ```bash
    kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | base64 -d > token
    kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.ca\.crt}' | base64 -d > ca.crt
    kubectl -n elastic-system get secret eck-snapshot-export-key -o jsonpath='{.data.key}' | base64 -d
@@ -513,33 +526,34 @@ After a reinstall of the cluster, the new repository has a new uuid, so its line
    KUBECONFIG=/etc/eck-pull/kubeconfig ACCEPT_LINEAGE=<lineage> python3 /opt/eck-pull/eck-pull-copy.py /srv/eck-offsite
    ```
 
-4. Test a restore. `view` decrypts a lineage, and checks each file against its sha256 and its tag. It makes the directory only when every file is right. It asks for the key. The directory holds the logs in clear, so do this on a machine that you trust, not on the backup server, with the target copied there or mounted read-only. Then restore from that directory, read-only, in an Elasticsearch of the version `elasticsearch.version`. The integrity check ends with `"result":"pass"`:
+4. Test a restore. `view` decrypts a lineage, and checks each file against its sha256 and its tag. It makes the directory only when every file is right and a generation is among them. It asks for the key. The directory holds the logs in clear, so do this on a machine that you trust, not on the backup server, with the target copied there or mounted read-only. Only you can read the directory: run `view` as yourself, not as root, and Elasticsearch with your user id (`--user`). Then restore from that directory, read-only, in an Elasticsearch of the version `elasticsearch.version`. The integrity check runs only when `view`, Elasticsearch and the registration succeeded, and ends with `"result":"pass"`:
 
    ```bash
-   python3 eck-pull-copy.py view /mnt/eck-offsite <lineage> /srv/eck-restore
+   python3 eck-pull-copy.py view /mnt/eck-offsite <lineage> "$HOME/eck-restore" &&
    docker run --detach --name eck-offsite-test --publish 127.0.0.1:9200:9200 \
+     --user "$(id -u):0" \
      --env discovery.type=single-node --env xpack.security.enabled=false \
      --env node.store.allow_mmap=false --env path.repo=/repository \
-     --volume /srv/eck-restore:/repository:ro \
-     docker.elastic.co/elasticsearch/elasticsearch:<version>
-   timeout 180 sh -c 'until curl -fs localhost:9200 >/dev/null; do sleep 2; done'
+     --volume "$HOME/eck-restore:/repository:ro" \
+     docker.elastic.co/elasticsearch/elasticsearch:<version> &&
+   timeout 180 sh -c 'until curl -fs localhost:9200 >/dev/null; do sleep 2; done' &&
    curl -fsS -X PUT localhost:9200/_snapshot/offsite -H 'Content-Type: application/json' \
-     -d '{"type": "fs", "settings": {"location": "/repository", "readonly": true}}'
-   curl -s -X POST "localhost:9200/_snapshot/offsite/_verify_integrity" | tail -c 200
-   curl -s "localhost:9200/_cat/snapshots/offsite?v"
+     -d '{"type": "fs", "settings": {"location": "/repository", "readonly": true}}' &&
+   curl -fsS -X POST "localhost:9200/_snapshot/offsite/_verify_integrity" | tail -c 200
+   curl -fsS "localhost:9200/_cat/snapshots/offsite?v"
    ```
 
    Restore one day as in [Commands](#commands), at `http://localhost:9200` without a password, with `offsite` in place of `mip-snapshots`. Then remove the container and the directory:
 
    ```bash
    docker rm -f eck-offsite-test
-   rm -r /srv/eck-restore
+   rm -r "$HOME/eck-restore"
    ```
 
    To leave out what later pulls added, give `view` the time of the last pull to keep, from the journal names in `/mnt/eck-offsite/.pulls`:
 
    ```bash
-   python3 eck-pull-copy.py view /mnt/eck-offsite <lineage> /srv/eck-restore 20261214T100000Z
+   python3 eck-pull-copy.py view /mnt/eck-offsite <lineage> "$HOME/eck-restore" 20261214T100000Z
    ```
 
 The token does not expire. Keep it only on the server. To replace it, delete the Secret `eck-snapshot-puller-token`, apply the file again, and repeat steps 1 and 2.

@@ -10,19 +10,25 @@ Usage:
       the current lineage move to <lineage>.
   eck-pull-copy.py view <target> <lineage> <directory> [<time>]
       Make <directory> a repository to restore from: the files of <lineage> that the pulls up
-      to <time> added, or all pulls without <time>, decrypted. Each file is checked against
+      to <time> hold, or all pulls without <time>, decrypted. Each file is checked against
       its sha256 in the journal and against its tag; the directory is made only when every
-      file is right. <time> is the time in the name of a journal in <target>/.pulls, such as
-      20261214T100000Z. Asks for the key, or reads it from the file in KEY_FILE.
+      file is right and a generation (index-N) is among them. Only its owner can read it.
+      <time> is the time in the name of a journal in <target>/.pulls, such as
+      20261214T100000Z. Asks for the key, or reads it from the file in KEY_FILE. The target
+      can come from a server that is not trusted: view takes only valid paths from the
+      journals, and only files inside the target.
 
 Settings in the environment: NAMESPACE (elastic-system), STATEFULSET (eck-snapshot-export),
-WAIT_MINUTES (60: how long to wait for the export pod, which waits for a copy or stage job).
+WAIT_MINUTES (60: how long to wait for the export pod, which waits for a copy or stage job),
+RETENTION_DAYS (400; keep it equal to lifecycle.copy.keepDays of the chart).
 Needs Python 3.9 or later, standard library only, and kubectl 1.30 or later.
 
 The server decides what a pull may do. The cluster can only add files, never change one:
-- A file of the target is never written again or deleted. A file that a journal names, and
-  that is missing in the target, is fetched again in any lineage, and taken only with the
-  sha256 of its journal.
+- A file of the target is never written again. A file that a journal names, and that is
+  missing in the target, is fetched again in any lineage, and taken only with the sha256 of
+  its journal.
+- A pull deletes a file only when the copy no longer has it and it is older than
+  RETENTION_DAYS, as the copy job does. The journal names each deletion.
 - Only the current lineage receives new files. The current lineage is in the journal of the
   server. It moves to another lineage only in a pull with ACCEPT_LINEAGE set to that lineage:
   after a reinstall, after the repository was set back, or when someone changed the copy, a
@@ -43,18 +49,25 @@ The export pod encrypts every file but `current` with a key that stays in the cl
 sizes and encrypted content. A pull takes only files with the header of the key in its
 journal; another key is a problem, as the earlier pulls need the earlier key.
 
-A pull that finds a problem changes nothing in the target. Otherwise it writes a journal,
-<target>/.pulls/<time>-01.pending, with the key, the current lineage, and the size and
-sha256 of each file it adds. It links the files, and then commits the journal as
-<time>-01.json. A pull that stops in between, for example on a full disk, leaves the pending
-journal; the next pull commits it with the files that arrived. Only committed journals
-count. A pull succeeds, and writes <target>/.last-pull, only when the current lineage has a
-generation (index-N) in the target. Alert when .last-pull is older than two days.
+A pull first finishes the pending journal of a pull that stopped (below). A pull that then
+finds a problem in the list or in the files changes nothing in the target. Otherwise it writes
+a journal, <target>/.pulls/<time>-01.pending, with the key, the current lineage, the size and
+sha256 of each file it adds, and the files it deletes. It links the new files, deletes the
+old ones, and then commits the journal as <time>-01.json. A pull that stops in between, for
+example on a full disk, leaves the pending journal. The next pull commits it with the files
+that arrived; the others stay in it as missing, and that pull fetches them. A file that
+arrived with other content stops the pulls until someone deletes it. Only committed journals
+count.
+
+A pull succeeds, and writes <target>/.last-pull, only when the copy has files of its current
+lineage, and that lineage has a generation (index-N) in the target. Otherwise it keeps what it
+took, and fails. Alert when .last-pull is older than two days.
 """
 
 from __future__ import annotations
 
 import base64
+import calendar
 import ctypes
 import errno
 import fcntl
@@ -72,6 +85,7 @@ import stat
 import subprocess
 import sys
 import tarfile
+import tempfile
 import threading
 import time
 from pathlib import Path
@@ -142,7 +156,7 @@ def generation_key(path: str) -> tuple:
     return (0, path, 0) if number is None else (1, lineage_of(path), number)
 
 
-def parse_list(output: str) -> tuple[str, dict[str, int]]:
+def parse_list(output: str) -> tuple[str, str, dict[str, int]]:
     lines = output.splitlines()
     if not lines or not lines[0].startswith("epoch\t"):
         raise Failed("the list of the export pod has no epoch")
@@ -203,11 +217,21 @@ def newest_journal(target: Path) -> dict:
     return json.loads(found[-1].read_text()) if found else {}
 
 
+def named(entry: dict) -> dict[str, dict]:
+    """The files that a journal names: those it added, and those missing (recover)."""
+    return {**entry.get("missing", {}), **entry["files"]}
+
+
 def journaled(target: Path) -> dict[str, dict]:
-    """Every file that a committed journal names, with its size and sha256."""
+    """Every file that a committed journal names, with its size, its sha256 and the time of
+    its pull, but not the files that a later journal deleted."""
     files: dict[str, dict] = {}
     for journal in journals(target):
-        files.update(json.loads(journal.read_text())["files"])
+        entry = json.loads(journal.read_text())
+        for path, info in named(entry).items():
+            files[path] = {**info, "time": entry["time"]}
+        for path in entry.get("deleted", []):
+            files.pop(path, None)
     return files
 
 
@@ -217,6 +241,14 @@ def sync(path: Path) -> None:
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
+
+
+def sha256_of(path: Path) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as file:
+        for chunk in iter(lambda: file.read(CHUNK), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def write_new(path: Path, source) -> tuple[int, str]:
@@ -383,25 +415,97 @@ def commit(pending: Path) -> Path:
     return committed
 
 
-def recover(target: Path) -> None:
-    """Finishes the journal of a pull that stopped while it linked its files. It keeps the
-    files that arrived, and the move of the current lineage, which that pull had accepted."""
+def recover(target: Path) -> list[str]:
+    """Finishes the journal of a pull that stopped while it linked or deleted files. It keeps
+    the files that arrived, and the move of the current lineage, which that pull had accepted.
+    The files that did not arrive stay in the journal as missing: the next pull fetches them,
+    in any lineage, with the same sha256. A file that arrived with other content keeps the
+    journal pending, and the pulls stop until someone deletes that file."""
     for pending in sorted((target / JOURNAL).glob("*.pending")):
         entry = json.loads(pending.read_text())
-        listed = entry["files"]
-        entry["files"] = {
-            path: info
-            for path, info in listed.items()
-            if (target / path).is_file()
-            and (target / path).stat().st_size == info["size"]
-        }
+        listed = named(entry)
+        arrived: dict[str, dict] = {}
+        missing: dict[str, dict] = {}
+        problems = []
+        for path, info in listed.items():
+            final = target / path
+            if not final.is_file() or final.stat().st_size != info["size"]:
+                missing[path] = info
+            elif sha256_of(final) == info["sha256"]:
+                arrived[path] = info
+            else:
+                problems.append(
+                    f"{path} in the target is not the file that the pull of"
+                    f" {pending.name} received: delete it, and the next pull fetches it"
+                    " again"
+                )
+        if problems:
+            return problems
+        entry["files"] = arrived
+        entry["missing"] = missing
+        entry["deleted"] = [
+            path for path in entry.get("deleted", []) if not (target / path).exists()
+        ]
         entry["recovered"] = True
         write_atomically(pending, entry)
         committed = commit(pending)
         print(
             f"Finished the journal {committed.name} of a pull that did not end:"
-            f" {len(entry['files'])} of {len(listed)} files had arrived"
+            f" {len(arrived)} of {len(listed)} files had arrived"
         )
+    return []
+
+
+def retention_days() -> int:
+    text = os.environ.get("RETENTION_DAYS", "400")
+    if not text.isdigit() or int(text) < 1:
+        raise Failed(f"RETENTION_DAYS={text!r} is not a number of days")
+    return int(text)
+
+
+def expired_files(
+    target: Path,
+    known: dict[str, dict],
+    inventory: dict[str, int],
+    local: dict[str, int],
+    days: int,
+) -> list[str]:
+    """The files that a pull deletes, by the rule of the copy job: the journaled files that
+    the copy no longer has, older than days. The time of a file is the time of its copy, kept
+    in the target; for a file missing in the target, the time of its pull."""
+    limit = time.time() - days * 86400
+    expired = []
+    for path, info in known.items():
+        if path in inventory:
+            continue
+        if path in local:
+            since = os.stat(target / path).st_mtime
+        else:
+            since = calendar.timegm(time.strptime(info["time"], "%Y%m%dT%H%M%SZ"))
+        if since < limit:
+            expired.append(path)
+    return sorted(expired)
+
+
+def delete_files(target: Path, paths: list[str]) -> None:
+    """Deletes files of the target, and the directories that they leave empty."""
+    directories = set()
+    for path in paths:
+        try:
+            (target / path).unlink()
+        except FileNotFoundError:
+            continue
+        directories.add((target / path).parent)
+    for directory in sorted(directories, key=lambda d: len(d.parts), reverse=True):
+        while directory != target:
+            try:
+                directory.rmdir()
+            except OSError:
+                break
+            directory = directory.parent
+    for directory in directories | {target}:
+        if directory.is_dir():
+            sync(directory)
 
 
 def discard(stream) -> None:
@@ -571,17 +675,29 @@ def pull(source, target: Path, accept: str | None = None) -> int:
 
 
 def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
-    recover(target)
+    days = retention_days()
+    stopped = recover(target)
+    if stopped:
+        for problem in stopped[:20]:
+            print(f"PROBLEM: {problem}", file=sys.stderr)
+        print("Nothing changed in the target.", file=sys.stderr)
+        return 1
     problems: list[str] = []
     warnings: list[str] = []
     local = local_files(target)
-    present = {lineage_of(path) for path in local} | lineage_directories(target)
     known = journaled(target)
+    # A lineage that a journal names is not new, also when none of its files arrived.
+    present = (
+        {lineage_of(path) for path in local}
+        | lineage_directories(target)
+        | {lineage_of(path) for path in known}
+    )
     last = newest_journal(target)
     old_current = last.get("current")
     wanted: dict[str, int] = {}
     again: set[str] = set()
     hashes: dict[str, str] = {}
+    expired: list[str] = []
 
     try:
         source.start()
@@ -601,9 +717,7 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
         listed = {lineage_of(path) for path in inventory if path != CURRENT}
         current = old_current
         if copy_current not in listed:
-            warnings.append(
-                f"the current lineage {copy_current} of the copy has no file yet"
-            )
+            pass  # the target keeps its current lineage, and the pull fails at the end
         elif old_current is None or copy_current == old_current:
             current = copy_current
         elif copy_current in present:
@@ -680,9 +794,11 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
                         f"{path} has other content in the copy in the cluster than in"
                         " the target"
                     )
+        expired = expired_files(target, known, inventory, local, days)
         print(f"Files listed: {len(inventory)}")
         print(f"Files compared: {len(chosen)}")
         print(f"Files to pull: {0 if problems else len(wanted)}")
+        print(f"Files to delete: {0 if problems else len(expired)}")
         if wanted and not problems:
             hashes = source.fetch(epoch, key, wanted, staging)
             for path in sorted(again):
@@ -713,11 +829,13 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
         "files": {
             path: {"size": wanted[path], "sha256": hashes[path]} for path in wanted
         },
+        "deleted": expired,
     }
-    # Pending until every file is linked. A pull that stops before leaves it to the next
-    # pull, which finishes it (recover).
+    # Pending until every file is linked and deleted. A pull that stops before leaves it to
+    # the next pull, which finishes it (recover).
     pending = write_pending(target, entry)
     publish(staging, target, list(wanted), problems)
+    delete_files(target, expired)
     local = local_files(target)
     for path, size in inventory.items():
         taken = path in wanted or lineage_of(path) in open_lineages
@@ -730,7 +848,19 @@ def pull_locked(source, target: Path, staging: Path, accept: str | None) -> int:
     journal = commit(pending)
     if moved:
         print(f"Current lineage: {old_current} -> {current}")
-    if current is None or not any(
+    if expired:
+        print(
+            f"Deleted {len(expired)} files that the copy no longer has, older than {days}"
+            " days"
+        )
+    if current != copy_current:
+        print(
+            f"PROBLEM: the copy has no file of its current lineage {copy_current} yet:"
+            " .last-pull is not renewed",
+            file=sys.stderr,
+        )
+        return 1
+    if not any(
         lineage_of(path) == current and generation_of(path) is not None
         for path in local
     ):
@@ -851,13 +981,18 @@ def read_key() -> Keys:
     return Keys(key)
 
 
+def private(path: str, flags: int) -> int:
+    """Opens a new file that only its owner can read: it holds logs in clear."""
+    return os.open(path, flags | os.O_NOFOLLOW, 0o600)
+
+
 def decrypt(source: Path, final: Path, name: str, keys: Keys) -> tuple[str, bool]:
     """Writes the decrypted file to final. Returns the sha256 of the encrypted file, and
     whether it is complete, of this key, and its tag right."""
     digest = hashlib.sha256()
     encoded = name.encode()
     remaining = source.stat().st_size - OVERHEAD
-    with open(source, "rb") as file, open(final, "xb") as out:
+    with open(source, "rb") as file, open(final, "xb", opener=private) as out:
         header = file.read(HEADER)
         digest.update(header)
         if remaining < 0 or header[: len(MAGIC) + 8] != MAGIC + keys.id:
@@ -878,6 +1013,38 @@ def decrypt(source: Path, final: Path, name: str, keys: Keys) -> tuple[str, bool
     return digest.hexdigest(), remaining == 0 and hmac.compare_digest(mac.digest(), tag)
 
 
+def selected(
+    target: Path, lineage: str, until: str | None, keys: Keys
+) -> dict[str, dict]:
+    """The files of a lineage that the pulls up to a time hold: added or missing, and not
+    deleted since. The journals can come from a server that is not trusted: a path that is
+    not valid stops view."""
+    files: dict[str, dict] = {}
+    for journal in journals(target):
+        if until is not None and journal.name[:16] > until:
+            break
+        try:
+            entry = json.loads(journal.read_text())
+            for path, info in named(entry).items():
+                if path == CURRENT or not valid_path(path):
+                    raise Failed(
+                        f"{journal.name} names a path that is not valid: {path!r}"
+                    )
+                if lineage_of(path) != lineage:
+                    continue
+                if entry.get("key") != keys.id.hex():
+                    raise Failed(
+                        f"{journal.name} took files of {lineage} with the key"
+                        f" {entry.get('key')}, not with this one ({keys.id.hex()})"
+                    )
+                files[path] = {"size": int(info["size"]), "sha256": str(info["sha256"])}
+            for path in entry.get("deleted", []):
+                files.pop(path, None)
+        except (ValueError, KeyError, TypeError, AttributeError) as error:
+            raise Failed(f"{journal.name} is not a valid journal: {error!r}") from None
+    return files
+
+
 def view(
     target: Path, lineage: str, directory: Path, until: str | None, keys: Keys
 ) -> int:
@@ -887,42 +1054,42 @@ def view(
         raise Failed(f"{until!r} is not a time such as 20261214T100000Z")
     if directory.exists():
         raise Failed(f"{directory} exists: give a new directory")
-    files: dict[str, dict] = {}
-    for journal in journals(target):
-        if until is not None and journal.name[:16] > until:
-            break
-        entry = json.loads(journal.read_text())
-        for path, info in entry["files"].items():
-            if lineage_of(path) == lineage:
-                if entry.get("key") != keys.id.hex():
-                    raise Failed(
-                        f"{journal.name} took files of {lineage} with the key"
-                        f" {entry.get('key')}, not with this one ({keys.id.hex()})"
-                    )
-                files[path] = info
+    files = selected(target, lineage, until, keys)
     if not files:
-        raise Failed(f"no pull added a file of {lineage} up to that time")
-    # Built aside and renamed at the end: the directory exists only when every file is
-    # right, so a restore cannot start from a part of a lineage.
-    work = directory.with_name(f".{directory.name}.partial")
-    shutil.rmtree(work, ignore_errors=True)
-    work.mkdir(parents=True)
+        raise Failed(f"the pulls up to that time hold no file of {lineage}")
+    if not any(generation_of(path) is not None for path in files):
+        raise Failed(
+            f"the pulls up to that time hold no generation (index-N) of {lineage}:"
+            " nothing to restore from"
+        )
+    root = target.resolve()
+    directory.parent.mkdir(parents=True, exist_ok=True)
+    # Built aside, readable only by its owner, and renamed at the end: the directory exists
+    # only when every file is right, so a restore cannot start from a part of a lineage.
+    work = Path(
+        tempfile.mkdtemp(
+            prefix=f".{directory.name}.", suffix=".partial", dir=directory.parent
+        )
+    )
     damaged = []
     try:
         for path, info in sorted(files.items()):
             source = target / path
+            # Missing, or a link out of the target.
+            if not source.is_file() or not source.resolve().is_relative_to(root):
+                damaged.append(path)
+                continue
             final = work / path.split("/", 1)[1]
             final.parent.mkdir(parents=True, exist_ok=True)
             partial = final.with_name(f".{final.name}.partial")
-            if not source.is_file():
-                damaged.append(path)
-                continue
             sha256, right = decrypt(source, partial, path, keys)
             if sha256 != info["sha256"] or not right:
                 partial.unlink()
                 damaged.append(path)
                 continue
             os.rename(partial, final)
+        if not damaged:
+            os.rename(work, directory)
     except BaseException:
         shutil.rmtree(work, ignore_errors=True)
         raise
@@ -941,7 +1108,6 @@ def view(
             file=sys.stderr,
         )
         return 1
-    os.rename(work, directory)
     print(f"{len(files)} files of {lineage} in {directory}, decrypted")
     return 0
 
