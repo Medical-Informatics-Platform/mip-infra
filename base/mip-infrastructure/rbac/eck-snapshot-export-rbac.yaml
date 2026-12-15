@@ -82,7 +82,8 @@ spec:
         request.userInfo.username == 'system:serviceaccount:elastic-system:eck-snapshot-puller'
   validations:
     - expression: >-
-        !has(object.spec) || !has(object.spec.replicas) || object.spec.replicas <= 1
+        !has(object.spec) || !has(object.spec.replicas) || object.spec.replicas <=
+        1
       message: eck-snapshot-puller can scale eck-snapshot-export only to 0 or 1
 ---
 apiVersion: admissionregistration.k8s.io/v1
