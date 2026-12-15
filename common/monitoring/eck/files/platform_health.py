@@ -11,10 +11,15 @@ Problems, by key:
   controller Service is ready. Its readiness probe, /healthcheck, fails when the controller
   cannot reach its workers, local or remote.
 - remote:<cluster>: a remote cluster that joined Submariner has no connected tunnel at the
-  active gateway. Skipped where Submariner is not installed.
+  active gateway.
+- submariner: no Submariner gateway is active, so no remote cluster can be reached.
+  Neither is checked where Submariner is not installed, or while no gateway runs and no
+  cluster has joined.
 - elasticsearch: ECK reports the health of the Elasticsearch resource as red or unknown.
 - cronjob:<name>: the lifecycle or the copy CronJob has had no successful run for maxHours, or
   does not exist.
+- export: the export pod of the off-site pull has run one hour longer than its window: a pull
+  did not end.
 - check:<name>: a check failed, for example because the RBAC does not cover a renamed object.
 
 A problem is reported when it has lasted graceMinutes, and the job fails while there are any.
