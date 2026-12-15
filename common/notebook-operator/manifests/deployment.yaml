@@ -33,7 +33,7 @@ spec:
           # Pinned by digest: the tag is mutable and nodes pull IfNotPresent.
           # Same image as the spawn API (spawn-api.yaml); version matches the MIP release pinned in
           # deployments/shared-apps/mip-stack/mip-stack.yaml.
-          image: hbpmip/mip-notebook-operator:9.3.1@sha256:46231dd084a32a7cc8395e7267a72c97480d7d3a266f558d0da37298b7103bd3
+          image: hbpmip/mip-notebook-operator:9.3.2@sha256:e24bf69141505225b2ef75bb990a91bf49f010511daa743cd9edadce5a7850e2
           args: [--leader-elect, --health-probe-bind-address=:8081]
           env:
             # Federation namespaces, written by the mip-notebook-rbac-manager CronJob

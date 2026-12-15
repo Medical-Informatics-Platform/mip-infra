@@ -23,7 +23,7 @@ spec:
     namespace: federation-z
   sources:
     - repoURL: https://github.com/Medical-Informatics-Platform/mip
-      targetRevision: 5b482d442f23da3301f07d018546560acc4490f2  # 9.3.1
+      targetRevision: f8d2e3a3dece5d725cce4a1317a1f6473c116ccf  # 9.3.2
       path: deployment/kubernetes
       helm:
         valueFiles:
