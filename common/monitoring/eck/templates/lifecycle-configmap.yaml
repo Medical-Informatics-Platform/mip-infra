@@ -43,6 +43,14 @@ lease for a manual one (files/lifecycle.py). */}}
   "submarinerNamespace" $ph.submarinerNamespace
   "cronJobs" $cronJobs
   "teams" (and .Values.alertNotifier.enabled ($teams.enabled | default false)) }}
+{{- if and $cp.enabled $cp.export.enabled }}
+{{- /* The export pod runs one window, then waits to be stopped: one hour more is a pull
+that did not end. */}}
+{{- $_ := set $platformHealth "exportPod" (dict
+  "name" (printf "%s-snapshot-export-0" .Release.Name)
+  "statefulSet" (printf "%s-snapshot-export" .Release.Name)
+  "maxMinutes" (add (int $cp.export.windowMinutes) 60)) }}
+{{- end }}
 {{- $config := dict
   "url" (printf "https://%s-es-http.%s.svc:9200" .Values.elasticsearch.name $esNs)
   "user" $lc.user.name
@@ -66,7 +74,7 @@ metadata:
     app.kubernetes.io/instance: {{ .Release.Name }}
 data:
   config.json: {{ toPrettyJson $config | quote }}
-{{- range $file := list "es_client.py" "kube_client.py" "teams.py" "lifecycle.py" "snapshot_view.py" "snapshot_copy.py" "platform_health.py" }}
+{{- range $file := list "es_client.py" "kube_client.py" "teams.py" "lifecycle.py" "snapshot_view.py" "snapshot_copy.py" "snapshot_export.py" "platform_health.py" }}
   {{ $file }}: |
 {{ $.Files.Get (printf "files/%s" $file) | indent 4 }}
 {{- end }}

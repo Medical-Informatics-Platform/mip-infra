@@ -26,8 +26,9 @@ spec:
               config:
                 node.store.allow_mmap: false
               podTemplate:
-                # No empty metadata/labels maps: the ECK operator strips
-                # zero-value fields, leaving Argo CD permanently OutOfSync.
+                # No empty labels or annotations maps: the ECK operator drops
+                # them, and Argo CD would stay OutOfSync. The chart adds the
+                # empty metadata that ECK writes (templates/elasticsearch.yaml).
                 spec:
                   containers:
                     - name: elasticsearch
@@ -47,6 +48,10 @@ spec:
                       requests:
                         storage: 50Gi
                     storageClassName: ceph-corbo-rbd-hdd-retain
+        lifecycle:
+          copy:
+            # The cluster has no VolumeSnapshotClass for CephFS. Set auto when it has one.
+            mode: readonly
         observability:
           metricbeat:
             enabled: true
@@ -66,6 +71,16 @@ spec:
       name: eck-snapshot-copy-user
       namespace: elastic-system
       jsonPointers: [/data/password]
+    - kind: Secret
+      name: eck-snapshot-export-key
+      namespace: elastic-system
+      jsonPointers: [/data/key]
+    # The off-site pull scales it (README, "Off-site copy").
+    - group: apps
+      kind: StatefulSet
+      name: eck-snapshot-export
+      namespace: elastic-system
+      jsonPointers: [/spec/replicas]
     # The platform health job writes its state there.
     - kind: ConfigMap
       name: eck-platform-health-state

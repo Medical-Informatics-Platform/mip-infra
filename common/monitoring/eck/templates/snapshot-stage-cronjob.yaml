@@ -41,7 +41,9 @@ spec:
           labels:
             app.kubernetes.io/name: {{ .Release.Name }}-snapshot-stage
             app.kubernetes.io/instance: {{ .Release.Name }}
+            {{- include "eck-stack.copyVolumeLabel" . | nindent 12 }}
         spec:
+          {{- include "eck-stack.copyVolumeAffinity" . | nindent 10 }}
           restartPolicy: Never
           automountServiceAccountToken: false
           enableServiceLinks: false

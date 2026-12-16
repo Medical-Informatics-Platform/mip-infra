@@ -11,10 +11,15 @@ Problems, by key:
   controller Service is ready. Its readiness probe, /healthcheck, fails when the controller
   cannot reach its workers, local or remote.
 - remote:<cluster>: a remote cluster that joined Submariner has no connected tunnel at the
-  active gateway. Skipped where Submariner is not installed.
+  active gateway.
+- submariner: no Submariner gateway is active, so no remote cluster can be reached.
+  Neither is checked where Submariner is not installed, or while no gateway runs and no
+  cluster has joined.
 - elasticsearch: ECK reports the health of the Elasticsearch resource as red or unknown.
 - cronjob:<name>: the lifecycle or the copy CronJob has had no successful run for maxHours, or
   does not exist.
+- export: the export pod of the off-site pull has run one hour longer than its window: a pull
+  did not end.
 - check:<name>: a check failed, for example because the RBAC does not cover a renamed object.
 
 A problem is reported when it has lasted graceMinutes, and the job fails while there are any.
@@ -107,6 +112,10 @@ def check_remote_clusters(kube: Kubernetes, config: dict) -> Problems:
     endpoints = get(kube, f"{base}/endpoints", missing_ok=True)
     if gateways is None or endpoints is None:
         # Submariner is not installed.
+        return {}
+    if not gateways["items"] and not endpoints["items"]:
+        # No gateway runs and no cluster has joined yet: there is nothing to reach. When
+        # a gateway stops later, the Endpoints of the joined clusters stay and are reported.
         return {}
     active = [
         gateway
@@ -210,12 +219,37 @@ def check_cronjobs(kube: Kubernetes, config: dict) -> Problems:
     return problems
 
 
+def check_export_pod(kube: Kubernetes, config: dict) -> Problems:
+    """The export pod of the off-site pull, still running after its window: a pull did not
+    end. The pod keeps the copy volume mounted, so a copy or stage job on another node cannot
+    start."""
+    watch = config.get("exportPod")
+    if not watch:
+        return {}
+    pod = get(
+        kube,
+        f"/api/v1/namespaces/{config['namespace']}/pods/{watch['name']}",
+        missing_ok=True,
+    )
+    if pod is None:
+        return {}
+    since = datetime.fromisoformat(pod["metadata"]["creationTimestamp"])
+    minutes = (time.time() - since.timestamp()) / 60
+    if minutes <= watch["maxMinutes"]:
+        return {}
+    return {
+        "export": f"the pod {watch['name']} has run for {minutes / 60:.0f} hours, so a pull"
+        f" did not end: scale the StatefulSet {watch['statefulSet']} to 0"
+    }
+
+
 CHECKS = {
     "nodes": lambda kube, config: check_nodes(kube),
     "federations": check_federations,
     "remote clusters": check_remote_clusters,
     "Elasticsearch": check_elasticsearch,
     "CronJobs": check_cronjobs,
+    "export pod": check_export_pod,
 }
 
 

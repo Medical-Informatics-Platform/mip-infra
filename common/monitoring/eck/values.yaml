@@ -65,7 +65,13 @@ elasticsearch:
   # renovate: datasource=docker depName=docker.elastic.co/elasticsearch/elasticsearch
   version: 8.19.26
   labels: {}
+  # The template adds argocd.argoproj.io/sync-options: Delete=false, so that deleting the
+  # Argo CD Application leaves Elasticsearch running. Set the key here to change it.
   annotations: {}
+  # DeleteOnScaledownOnly: ECK keeps the data claims when the Elasticsearch resource is
+  # deleted, so a new resource of the same name starts on the same data. The ECK default,
+  # DeleteOnScaledownAndClusterDeletion, deletes them with the resource.
+  volumeClaimDeletePolicy: DeleteOnScaledownOnly
   # No `http:` block: only set it to override operator defaults. Zero-value
   # leaves (selfSignedCertificate.disabled: false, empty annotations) are
   # stripped by the ECK operator's read-modify-write, so rendering them makes
@@ -208,6 +214,21 @@ lifecycle:
     # <release>-snapshot-stage copies a lineage of the copy for a restore (README, "Restore
     # from the copy"). Elasticsearch sees it under snapshots.path.
     stagingDirectory: restore-staging
+    # A StatefulSet with 0 replicas, for a server outside the cluster that pulls the copy
+    # (README, "Off-site copy"). The server scales it to 1, reads the copy, and scales it to 0.
+    export:
+      enabled: true
+      # The pod keeps the copy unchanged this long, then releases it, also when the server
+      # never scales the StatefulSet back to 0. Keep it shorter than the time between the end
+      # of the copy job and its next start.
+      windowMinutes: 240
+      resources:
+        requests:
+          cpu: 10m
+          memory: 32Mi
+        limits:
+          cpu: 500m
+          memory: 128Mi
     resources:
       requests:
         cpu: 10m

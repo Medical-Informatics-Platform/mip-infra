@@ -516,6 +516,58 @@ MANIFEST
   take_snapshot "$es" "${es_auth[@]}" >/dev/null
   echo "OK: the repository is writable again after the copy"
 
+  step "Verify the off-site pull with the account of the puller"
+  kubectl apply -f "$REPO_ROOT/base/mip-infrastructure/rbac/eck-snapshot-export-rbac.yaml"
+  retry 10 2 "the token of the puller was not created" bash -c \
+    "kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | grep -q ."
+  local puller=$WORKDIR/puller-kubeconfig admin token key lineage
+  token=$(kubectl -n elastic-system get secret eck-snapshot-puller-token -o jsonpath='{.data.token}' | base64 -d)
+  kubectl config view --raw --minify >"$puller"
+  admin=$(KUBECONFIG=$puller kubectl config view -o jsonpath='{.users[0].name}')
+  KUBECONFIG=$puller kubectl config set-credentials eck-snapshot-puller --token "$token" >/dev/null
+  KUBECONFIG=$puller kubectl config set-context --current --user eck-snapshot-puller >/dev/null
+  KUBECONFIG=$puller kubectl config unset "users.$admin" >/dev/null
+  if KUBECONFIG=$puller kubectl -n elastic-system get secrets >/dev/null 2>&1; then
+    fail "the puller can read Secrets"
+  fi
+  out=$(KUBECONFIG=$puller python3 "$REPO_ROOT/scripts/eck-pull-copy.py" "$WORKDIR/offsite" 2>&1) \
+    || { echo "$out"; fail "the off-site pull failed"; }
+  echo "$out"
+  [[ -s $WORKDIR/offsite/.last-pull ]] || fail "the pull wrote no .last-pull"
+  compgen -G "$WORKDIR/offsite/.pulls/*-01.json" >/dev/null || fail "the pull wrote no journal"
+  # The server gets the copy encrypted, and view decrypts it with the key of the cluster.
+  if grep -rlq '"snapshots"' "$WORKDIR/offsite" --exclude-dir=.pulls; then
+    fail "a pulled generation is in clear"
+  fi
+  key=$(kubectl -n elastic-system get secret eck-snapshot-export-key -o jsonpath='{.data.key}' | base64 -d)
+  lineage=$(python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["current"])' "$WORKDIR/offsite/.last-pull")
+  printf '%s' "$key" | KEY_FILE=/dev/stdin python3 "$REPO_ROOT/scripts/eck-pull-copy.py" \
+    view "$WORKDIR/offsite" "$lineage" "$WORKDIR/offsite-restore" || fail "view could not decrypt the pull"
+  grep -lq '"snapshots"' "$WORKDIR/offsite-restore"/index-* || fail "view gave no generation in clear"
+  echo "OK: the pull is encrypted, and view decrypts it with the key of the cluster"
+  out=$(KUBECONFIG=$puller python3 "$REPO_ROOT/scripts/eck-pull-copy.py" "$WORKDIR/offsite" 2>&1) \
+    || { echo "$out"; fail "the second off-site pull failed"; }
+  grep -qx 'Files to pull: 0' <<<"$out" || fail "the second pull fetched files again: $out"
+  [[ $(kubectl -n elastic-system get statefulset eck-snapshot-export -o jsonpath='{.spec.replicas}') == 0 ]] \
+    || fail "the pull did not scale the export StatefulSet back to 0"
+  echo "OK: the puller pulled the copy, then nothing new, and stopped the export pod"
+  # The admission policies let the puller run only list and send in the export pod, and
+  # scale it only to 0 or 1.
+  if out=$(KUBECONFIG=$puller kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=2 2>&1); then
+    fail "the puller could scale the export StatefulSet to 2"
+  fi
+  grep -q eck-snapshot-puller-scale <<<"$out" || fail "a scale to 2 refused for another reason: $out"
+  KUBECONFIG=$puller kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=1 >/dev/null
+  retry 30 2 "the export pod did not get ready" bash -c "kubectl -n elastic-system get pod eck-snapshot-export-0 \
+    -o jsonpath='{.status.conditions[?(@.type==\"Ready\")].status}' | grep -qx True"
+  if out=$(KUBECONFIG=$puller kubectl -n elastic-system exec -c export eck-snapshot-export-0 -- id 2>&1); then
+    fail "the puller could run another command in the export pod"
+  fi
+  grep -q eck-snapshot-puller-exec <<<"$out" || fail "another command refused for another reason: $out"
+  KUBECONFIG=$puller kubectl -n elastic-system scale statefulset eck-snapshot-export --replicas=0 >/dev/null
+  kubectl -n elastic-system wait --for=delete pod/eck-snapshot-export-0 --timeout=120s
+  echo "OK: the puller can run no other command in the export pod, and scale it only to 0 or 1"
+
   step "Verify a restore from the copy"
   run_job eck-snapshot-stage "e2e-snapshot-list-$run" 300 ACTION=list
   grep -qE '^  index-[0-9]+: [1-9][0-9]* snapshots' <<<"$JOB_LOG" \

@@ -100,3 +100,24 @@ control-plane: elastic-operator
 {{- end -}}
 {{- toYaml $config -}}
 {{- end -}}
+
+{{- /*
+The copy volume is ReadWriteOnce: the pods that mount it (copy, stage, export) can share it only
+on one node. A pod that starts while another holds it goes to that node when it can, instead of
+waiting for the volume. Label and affinity of these pods.
+*/ -}}
+{{- define "eck-stack.copyVolumeLabel" -}}
+{{ .Release.Name }}.mip/copy-volume: mounted
+{{- end -}}
+
+{{- define "eck-stack.copyVolumeAffinity" -}}
+affinity:
+  podAffinity:
+    preferredDuringSchedulingIgnoredDuringExecution:
+      - weight: 100
+        podAffinityTerm:
+          topologyKey: kubernetes.io/hostname
+          labelSelector:
+            matchLabels:
+              {{ .Release.Name }}.mip/copy-volume: mounted
+{{- end -}}

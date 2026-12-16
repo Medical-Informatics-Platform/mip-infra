@@ -26,7 +26,7 @@ patches:
                 config:
                   node.store.allow_mmap: false
                 podTemplate:
-                  # No empty metadata/labels maps — the operator strips them
+                  # No empty labels or annotations maps: the operator drops them
                   # and Argo CD would stay OutOfSync (see eck-stack.yaml).
                   spec:
                     containers:
