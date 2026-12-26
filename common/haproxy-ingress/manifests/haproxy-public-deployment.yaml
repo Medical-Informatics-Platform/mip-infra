@@ -42,7 +42,7 @@ spec:
         seccompProfile: {type: RuntimeDefault}
       containers:
         - name: controller
-          image: haproxytech/kubernetes-ingress:3.4.4@sha256:7d5160d4cd683017f31783db00bf3cd9715b37d612d897a7827c270f4d175172
+          image: haproxytech/kubernetes-ingress:3.4.4@sha256:f6e5300b246db33a05ba6fd66f932cbb9697aa1d6875e2a2d5faecdcf4725174
           imagePullPolicy: IfNotPresent
           args:
             - --configmap=ingress-nginx/haproxy
